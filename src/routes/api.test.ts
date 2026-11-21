@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { DEFAULT_CONFIG } from '../core/config';
 import {
   EMPTY_SIDE_EFFECTS,
   SCHEMA_VERSION,
@@ -340,6 +341,18 @@ const seedLedger = async (redis: ApiRedisMock, entry = buildEntry()) => {
   });
 };
 
+const seedActiveTotal = async (redis: ApiRedisMock, total: number) => {
+  await redis.set(
+    'user:id:t2_user:active_total',
+    JSON.stringify({
+      total,
+      decayAmount: DEFAULT_CONFIG.decayAmount,
+      decayIntervalDays: DEFAULT_CONFIG.decayIntervalDays,
+      expiresAtMs: Date.now() + 60_000,
+    })
+  );
+};
+
 const buildAsyncListing = <T>(items: T[]) => ({
   all: vi.fn(async () => items),
   get: vi.fn(async (count: number) => items.slice(0, count)),
@@ -458,7 +471,7 @@ describe('api routes', () => {
     const { api, redis } = await loadApi(['posts']);
     await seedViewContext(redis, { token: 'view-token' });
     await seedLedger(redis);
-    await redis.set('user:id:t2_user:active_total', '3');
+    await seedActiveTotal(redis, 3);
     await redis.set(
       'dashboard_bootstrap:testsub:mod-a',
       JSON.stringify({
@@ -500,11 +513,48 @@ describe('api routes', () => {
     expect(redis.values.has('dashboard_bootstrap:testsub:mod-a')).toBe(false);
   });
 
+  it('counts successful removals only in the inline profile', async () => {
+    const { api, redis } = await loadApi(['posts']);
+    await seedViewContext(redis);
+    await seedActiveTotal(redis, 6);
+    await redis.set(
+      'dashboard_bootstrap:testsub:mod-a',
+      JSON.stringify({
+        view: 'profile',
+        subredditName: 'testsub',
+        moderatorUsername: 'mod-a',
+        contextToken: 'token-1',
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+      })
+    );
+
+    const ruleLabel = 'Community rule';
+    for (const remove of ['succeeded', 'failed', 'pending'] as const) {
+      await seedLedger(
+        redis,
+        buildEntry({
+          entryId: remove,
+          action: 'warn_remove',
+          ruleLabel,
+          sideEffects: { ...EMPTY_SIDE_EFFECTS, remove },
+        })
+      );
+    }
+
+    const response = await api.request('/inline-profile-preview');
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      status: 'available',
+      summary: { removalsByRule: { [ruleLabel]: 1 } },
+    });
+  });
+
   it('uses cached active total for inline profile preview without recalculating totals', async () => {
     const { api, redis } = await loadApi(['posts']);
     await seedViewContext(redis, { token: 'view-token' });
     await seedLedger(redis);
-    await redis.set('user:id:t2_user:active_total', '9');
+    await seedActiveTotal(redis, 9);
     await redis.set(
       'dashboard_bootstrap:testsub:mod-a',
       JSON.stringify({
@@ -564,7 +614,7 @@ describe('api routes', () => {
         })
       );
     }
-    await redis.set('user:id:t2_user:active_total', '3');
+    await seedActiveTotal(redis, 3);
     await redis.set(
       'dashboard_bootstrap:testsub:mod-a',
       JSON.stringify({
@@ -698,7 +748,7 @@ describe('api routes', () => {
       expiresAtMs: Date.now() - 1,
     });
     await seedLedger(redis);
-    await redis.set('user:id:t2_user:active_total', '3');
+    await seedActiveTotal(redis, 3);
     await redis.set(
       'dashboard_bootstrap:testsub:mod-a',
       JSON.stringify({
@@ -737,7 +787,7 @@ describe('api routes', () => {
         username: 'TargetUser',
       })
     );
-    await redis.set('user:id:t2_user:active_total', '3');
+    await seedActiveTotal(redis, 3);
     await redis.set(
       'dashboard_bootstrap:testsub:mod-a',
       JSON.stringify({
@@ -1021,7 +1071,9 @@ describe('api routes', () => {
         },
       ],
     });
-    expect(redis.values.get('user:id:t2_user:active_total')).toBe('3');
+    expect(
+      JSON.parse(redis.values.get('user:id:t2_user:active_total') ?? 'null')
+    ).toMatchObject({ total: 3 });
   });
 
   it('does not advertise reversal to read-only moderators', async () => {
@@ -1035,12 +1087,12 @@ describe('api routes', () => {
     expect(body.canReverse).toBe(false);
   });
 
-  it('rejects history offsets beyond the bounded review window', async () => {
+  it('rejects unsafe history offsets', async () => {
     const { api, redis } = await loadApi(['posts']);
     await seedViewContext(redis);
 
     const response = await api.request(
-      '/history?contextToken=token-1&offset=100000'
+      '/history?contextToken=token-1&offset=9007199254740992'
     );
 
     expect(response.status).toBe(400);
@@ -1068,7 +1120,9 @@ describe('api routes', () => {
       activeTotal: 0,
       entries: [],
     });
-    expect(redis.values.get('user:id:t2_user:active_total')).toBe('0');
+    expect(
+      JSON.parse(redis.values.get('user:id:t2_user:active_total') ?? 'null')
+    ).toMatchObject({ total: 0 });
   });
 
   it('filters history entries and totals to the current subreddit', async () => {
@@ -1100,7 +1154,9 @@ describe('api routes', () => {
     expect(body.entries).toEqual([
       expect.objectContaining({ entryId: 'entry-current' }),
     ]);
-    expect(redis.values.get('user:id:t2_user:active_total')).toBe('3');
+    expect(
+      JSON.parse(redis.values.get('user:id:t2_user:active_total') ?? 'null')
+    ).toMatchObject({ total: 3 });
   });
 
   it('reads history by username for moderator dashboard lookup', async () => {
@@ -1150,35 +1206,47 @@ describe('api routes', () => {
     });
   });
 
-  it('does not advertise history pages beyond the bounded review window', async () => {
-    const { api, redis } = await loadApi(['posts']);
-    await seedViewContext(redis, {
-      userKey: undefined,
-      authorId: undefined,
-      authorName: undefined,
-    });
-    const baseMs = Date.UTC(2026, 0, 1);
-    for (let index = 0; index < 525; index += 1) {
-      await seedLedger(
+  it.each(['author', 'target'])(
+    'paginates %s History past 525 entries',
+    async (scope) => {
+      const { api, redis } = await loadApi(['posts']);
+      await seedViewContext(
         redis,
-        buildEntry({
-          entryId: `entry-${index}`,
-          targetId: 't3_target',
-          formNonce: `nonce-${index}`,
-          createdAtMs: baseMs + index,
-        })
+        scope === 'author'
+          ? {}
+          : { userKey: undefined, authorId: undefined, authorName: undefined }
       );
+      const baseMs = Date.now() - 60_000;
+      for (let index = 0; index < 526; index += 1) {
+        await seedLedger(
+          redis,
+          buildEntry({
+            entryId: 'entry-' + index,
+            createdAtMs: baseMs + index,
+            originalPoints: index === 0 ? 1 : 0,
+          })
+        );
+      }
+
+      const response = await api.request(
+        '/history?contextToken=token-1&offset=500'
+      );
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.entries).toHaveLength(25);
+      expect(body.nextOffset).toBe(525);
+
+      const lastPage = await api.request(
+        '/history?contextToken=token-1&offset=525'
+      );
+      expect(lastPage.status).toBe(200);
+      await expect(lastPage.json()).resolves.toMatchObject({
+        activeTotal: scope === 'author' ? 1 : 0,
+        entries: [{ entryId: 'entry-0', activePoints: 1 }],
+        nextOffset: null,
+      });
     }
-
-    const response = await api.request(
-      '/history?contextToken=token-1&offset=500'
-    );
-    const body = await response.json();
-
-    expect(response.status).toBe(200);
-    expect(body.entries).toHaveLength(25);
-    expect(body.nextOffset).toBeNull();
-  });
+  );
 
   it('rejects raw history lookups for read-only moderators', async () => {
     const { api, redis } = await loadApi(['posts']);
@@ -1476,7 +1544,9 @@ describe('api routes', () => {
       userKey: 'id:t2_someuser',
       activeTotal: 3,
     });
-    expect(redis.values.get('user:id:t2_someuser:active_total')).toBe('3');
+    expect(
+      JSON.parse(redis.values.get('user:id:t2_someuser:active_total') ?? 'null')
+    ).toMatchObject({ total: 3 });
   });
 
   it('rejects direct user-key recalculation unless the key is a Reddit user ID', async () => {
@@ -1569,6 +1639,32 @@ describe('api routes', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
+  it('shows a pending enforcement in History and rejects reversal during it', async () => {
+    const { api, reddit, redis } = await loadApi(['posts']);
+    await seedViewContext(redis);
+    await seedLedger(redis, buildEntry({ status: 'pending' }));
+
+    const history = await api.request('/history?contextToken=token-1');
+    await expect(history.json()).resolves.toMatchObject({
+      entries: [{ entryId: 'entry-1', enforcementInProgress: true }],
+    });
+
+    const response = await api.request('/reverse', {
+      method: 'POST',
+      body: JSON.stringify({
+        entryId: 'entry-1',
+        reversalReason: 'Issued in error',
+      }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({
+      error: 'enforcement_in_progress',
+    });
+    expect(reddit.addModNote).not.toHaveBeenCalled();
+    expect(reddit.modMail.createConversation).not.toHaveBeenCalled();
+  });
+
   it('requires posts or all permission for reversal', async () => {
     const { api, redis } = await loadApi(['wiki']);
     await seedLedger(redis);
@@ -1629,7 +1725,9 @@ describe('api routes', () => {
       status: 'reversed',
       activeTotal: 2,
     });
-    expect(redis.values.get('user:id:t2_user:active_total')).toBe('2');
+    expect(
+      JSON.parse(redis.values.get('user:id:t2_user:active_total') ?? 'null')
+    ).toMatchObject({ total: 2 });
     expect(reddit.addModNote).not.toHaveBeenCalled();
     expect(body.sideEffects.reversalModNote).toBe('skipped');
   });

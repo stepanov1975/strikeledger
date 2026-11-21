@@ -155,9 +155,9 @@ Use `StrikeLedger: Profile` from a post or comment to open a compact inline prof
 - Original points in the summary window.
 - Decayed points.
 - Reversed entry count.
-- Removals grouped by rule.
+- Successful removals grouped by rule.
 
-The preview comes from the selected post or comment menu action. It uses the cached active total and a small bounded ledger sample so the inline post stays fast and non-scrolling; if preview data is not immediately available, StrikeLedger shows the normal launcher instead. It has no recent-entry list, table, form, reversal controls, or internal scrolling. Click `Open StrikeLedger` to open expanded History for the same selected author, where the active total is recalculated from the active ledger window.
+The preview comes from the selected post or comment menu action. It uses the cached active total and a small bounded ledger sample so the inline post stays fast and non-scrolling; when the cached total expires at a decay step or the decay settings change, StrikeLedger shows the normal launcher until an expanded view or moderation action recalculates the total. It has no recent-entry list, table, form, reversal controls, or internal scrolling. Click `Open StrikeLedger` to open expanded History for the same selected author, where the active total is recalculated from the active ledger window.
 
 Moderators with full `all` permission can also open History from Admin by entering a username or `id:t2_*` user key in User lookup and clicking `History`. Username lookup resolves the live Reddit user first, then reads the ID-keyed ledger.
 
@@ -174,6 +174,8 @@ The limited view does not show target links, moderator names, side-effect detail
 ## Reversing A Ledger Entry
 
 A reversal removes a ledger entry's contribution from active totals without deleting the audit trail. Reversal does not undo Reddit side effects such as a removed post, public comment, private notice, or native mod note.
+
+History shows when a warning is still processing. Reopen History to refresh its status. A warning that remains pending for a minute can be reversed.
 
 To reverse an entry:
 

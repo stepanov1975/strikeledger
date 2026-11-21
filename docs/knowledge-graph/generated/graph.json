@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T13:01:24.405Z",
+  "generatedAt": "2026-11-21T13:13:22.852Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1986,7 +1986,8 @@
         "MarkTargetDeletedRequest",
         "MarkTargetDeletedResult",
         "ReverseLedgerEntryRequest",
-        "ReverseLedgerEntryResult"
+        "ReverseLedgerEntryResult",
+        "isEnforcementInProgress"
       ],
       "imports": [
         "src/core/domain.ts",
@@ -2235,6 +2236,7 @@
       "layer": "routes",
       "exports": [],
       "imports": [
+        "src/core/config.ts",
         "src/core/domain.ts"
       ],
       "tests": [],
@@ -4718,6 +4720,11 @@
     {
       "from": "src/index.ts",
       "to": "src/routes/triggers.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/api.test.ts",
+      "to": "src/core/config.ts",
       "kind": "imports"
     },
     {

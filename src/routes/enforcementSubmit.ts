@@ -608,6 +608,10 @@ export const handleEnforcementSubmit = async (
         ruleId: entry.ruleId,
         reason: result.reason,
       });
+      if (result.reason === 'target_deleted') {
+        return { showToast: 'StrikeLedger cannot warn deleted content.' };
+      }
+
       if (result.reason === 'transaction_conflict') {
         return {
           showToast:

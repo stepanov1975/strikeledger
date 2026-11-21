@@ -48,6 +48,7 @@ type LedgerEntryRow = {
   moderatorUsername: string;
   createdAtMs: number;
   status: string;
+  enforcementInProgress?: boolean;
   sideEffects: SideEffects;
   reversedAtMs?: number;
   reversedBy?: string;
@@ -375,6 +376,9 @@ const sideEffectSummary = (sideEffects: SideEffects): string => {
 };
 
 const formatReversalSummary = (entry: LedgerEntryRow): string | null => {
+  if (entry.enforcementInProgress) {
+    return 'Enforcement in progress. Reopen History to refresh.';
+  }
   if (entry.status !== 'reversed') {
     return null;
   }
@@ -453,7 +457,11 @@ const renderCompactEntryList = (
       card.append(create('div', 'compact-entry-note', reversalSummary));
     }
 
-    if (options.onReverse && entry.status !== 'reversed') {
+    if (
+      options.onReverse &&
+      entry.status !== 'reversed' &&
+      !entry.enforcementInProgress
+    ) {
       const actions = create('div', 'compact-entry-actions');
       const reverseButton = create('button', 'secondary-button', 'Reverse');
       reverseButton.type = 'button';
@@ -537,7 +545,7 @@ const renderEntryTable = (
     if (options.onReverse) {
       const actionCell = create('td');
       const actions = create('div', 'table-actions');
-      if (options.onReverse && entry.status !== 'reversed') {
+      if (entry.status !== 'reversed' && !entry.enforcementInProgress) {
         const reverseButton = create('button', 'secondary-button', 'Reverse');
         reverseButton.type = 'button';
         reverseButton.addEventListener('click', () => {
@@ -805,6 +813,9 @@ const reverseEntry = async (entry: LedgerEntryRow) => {
       }),
     });
 
+    if (response.status === 409) {
+      throw new Error('Enforcement is still in progress. Try again shortly.');
+    }
     if (!response.ok) {
       throw new Error(`Reversal failed with ${response.status}.`);
     }

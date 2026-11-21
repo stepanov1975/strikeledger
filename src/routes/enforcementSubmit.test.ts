@@ -156,6 +156,98 @@ const createHarness = (
 };
 
 describe('handleEnforcementSubmit', () => {
+  it('blocks reversal while the original warning is still performing Reddit actions', async () => {
+    const harness = createHarness();
+    await harness.repository.saveFormNonce(buildNonce());
+    const reverse = () =>
+      harness.repository.reverseLedgerEntry({
+        entryId: 'entry-1',
+        reversedBy: 'mod-b',
+        reversedAtMs: nowMs,
+        reversalReason: 'Issued in error',
+        config: DEFAULT_CONFIG,
+        nowMs,
+      });
+
+    vi.mocked(harness.post.addComment).mockImplementationOnce(async () => {
+      await expect(reverse()).resolves.toEqual({
+        status: 'enforcement_in_progress',
+      });
+      expect(harness.post.remove).not.toHaveBeenCalled();
+      return harness.publicComment as unknown as Awaited<
+        ReturnType<Post['addComment']>
+      >;
+    });
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: 'nonce-1', ruleId: 'rule-general' },
+      harness.dependencies
+    );
+    expect(response.showToast).toContain('Strike recorded');
+    expect(harness.post.remove).toHaveBeenCalledOnce();
+    await expect(reverse()).resolves.toMatchObject({
+      status: 'reversed',
+      activeTotal: 0,
+    });
+  });
+
+  it.each([
+    {
+      targetKind: 'post',
+      targetId: 't3_target',
+      deletedId: 't3_target',
+      deletedKind: 'post',
+    },
+    {
+      targetKind: 'comment',
+      targetId: 't1_target',
+      deletedId: 't1_target',
+      deletedKind: 'comment',
+    },
+    {
+      targetKind: 'comment',
+      targetId: 't1_target',
+      deletedId: 't3_parent',
+      deletedKind: 'post',
+    },
+  ] as const)(
+    'blocks a warning after a concurrent $deletedKind deletion of $deletedId',
+    async ({ targetKind, targetId, deletedId, deletedKind }) => {
+      const harness = createHarness();
+      await harness.repository.saveFormNonce(
+        buildNonce({ targetKind, targetId, action: 'warn' })
+      );
+      const createEntry = harness.repository.createLedgerEntry.bind(
+        harness.repository
+      );
+      vi.spyOn(harness.repository, 'createLedgerEntry').mockImplementationOnce(
+        async (request) => {
+          await expect(
+            harness.repository.markTargetDeleted({
+              targetId: deletedId,
+              targetKind: deletedKind,
+              subredditName: 'testsub',
+              deletedAtMs: nowMs,
+              getNowMs: () => nowMs,
+            })
+          ).resolves.toMatchObject({ scanned: 0, remaining: 0 });
+          return createEntry(request);
+        }
+      );
+
+      const response = await handleEnforcementSubmit(
+        { formNonce: 'nonce-1', ruleId: 'rule-general' },
+        harness.dependencies
+      );
+      expect(response.showToast).toContain('cannot warn deleted content');
+      await expect(
+        harness.repository.getLedgerEntry('entry-1')
+      ).resolves.toBeNull();
+      expect(harness.post.addComment).not.toHaveBeenCalled();
+      expect(harness.comment.reply).not.toHaveBeenCalled();
+    }
+  );
+
   it('creates one ledger entry and applies side effects to the nonce target', async () => {
     const harness = createHarness();
     const updateLedgerEntrySideEffects = vi.spyOn(

@@ -286,13 +286,16 @@ describe('LedgerRepository', () => {
         submittedAtMs: nowMs - 10 * 60 * 1000,
       }),
       'ledger_entry:entry-1',
+      'target:t3_target:deleted',
     ]);
     await expect(repo.getLedgerEntry(entry.entryId)).resolves.toEqual(entry);
     await expect(repo.getUserLedger(entry.userKey)).resolves.toEqual([entry]);
     await expect(
       repo.getTrackedUserIdsForAccountCheck(nowMs + 1, 10, 0)
     ).resolves.toEqual(['t2_user']);
-    await expect(repo.getCachedActiveTotal(entry.userKey)).resolves.toBe(1);
+    await expect(
+      repo.getCachedActiveTotal(entry.userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(1);
   });
 
   it('deletes a deleted user ledger from every index', async () => {
@@ -621,9 +624,77 @@ describe('LedgerRepository', () => {
     });
   });
 
+  it('lets a moderator reverse a stale pending warning', async () => {
+    const { repo, store } = createRepo();
+    const entry = buildEntry({ createdAtMs: nowMs - 60_000 });
+    await seedEntry(store, entry);
+
+    await expect(
+      repo.reverseLedgerEntry({
+        entryId: entry.entryId,
+        reversedAtMs: nowMs,
+        reversedBy: 'mod-b',
+        reversalReason: 'Enforcement stalled',
+        config: DEFAULT_CONFIG,
+        nowMs,
+      })
+    ).resolves.toMatchObject({ status: 'reversed', activeTotal: 0 });
+  });
+
+  it('expires the inline total at the next decay step and checks decay settings', async () => {
+    const { repo, store } = createRepo();
+    const entries = [
+      buildEntry({
+        entryId: 'older',
+        originalPoints: 3,
+        createdAtMs: nowMs - 28 * MS_PER_DAY,
+      }),
+      buildEntry({ entryId: 'newer', originalPoints: 1 }),
+    ];
+    for (const entry of entries) {
+      await seedEntry(store, entry);
+    }
+    const userKey = entries[0]!.userKey;
+    const changedConfig = { ...DEFAULT_CONFIG, decayAmount: 2 };
+
+    await store.set('user:id:t2_user:active_total', '4');
+    await expect(
+      repo.getCachedActiveTotal(userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBeNull();
+    await expect(
+      repo.recalculateActiveTotalForKeys(
+        [userKey],
+        userKey,
+        DEFAULT_CONFIG,
+        nowMs
+      )
+    ).resolves.toBe(4);
+    await expect(
+      repo.getCachedActiveTotal(userKey, changedConfig, nowMs)
+    ).resolves.toBeNull();
+
+    const decayAt = nowMs + 2 * MS_PER_DAY;
+    await expect(
+      repo.getCachedActiveTotal(userKey, DEFAULT_CONFIG, decayAt - 1)
+    ).resolves.toBe(4);
+    await expect(
+      repo.getCachedActiveTotal(userKey, DEFAULT_CONFIG, decayAt)
+    ).resolves.toBeNull();
+    store.nowMs = decayAt;
+    await expect(store.get('user:id:t2_user:active_total')).resolves.toBeNull();
+    await expect(
+      repo.recalculateActiveTotalForKeys(
+        [userKey],
+        userKey,
+        DEFAULT_CONFIG,
+        decayAt
+      )
+    ).resolves.toBe(3);
+  });
+
   it('initializes reversal side effects when an active entry is first reversed', async () => {
     const { repo } = createRepo();
-    const entry = buildEntry();
+    const entry = buildEntry({ status: 'succeeded' });
     await repo.saveFormNonce(buildNonce());
     await repo.createLedgerEntry({
       entry,
@@ -667,6 +738,7 @@ describe('LedgerRepository', () => {
 
     const entry = buildEntry({
       entryId: 'entry-current-sub',
+      status: 'succeeded',
       originalPoints: 3,
     });
     await repo.saveFormNonce(buildNonce());
@@ -680,7 +752,9 @@ describe('LedgerRepository', () => {
         config: DEFAULT_CONFIG,
       })
     ).resolves.toMatchObject({ status: 'created', activeTotal: 3 });
-    await expect(repo.getCachedActiveTotal(entry.userKey)).resolves.toBe(3);
+    await expect(
+      repo.getCachedActiveTotal(entry.userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(3);
 
     await expect(
       repo.reverseLedgerEntry({
@@ -692,7 +766,9 @@ describe('LedgerRepository', () => {
         nowMs,
       })
     ).resolves.toMatchObject({ status: 'reversed', activeTotal: 0 });
-    await expect(repo.getCachedActiveTotal(entry.userKey)).resolves.toBe(0);
+    await expect(
+      repo.getCachedActiveTotal(entry.userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(0);
   });
 
   it('does not merge username-key entries into ID-key totals', async () => {
@@ -710,6 +786,7 @@ describe('LedgerRepository', () => {
 
     const entry = buildEntry({
       entryId: 'entry-current',
+      status: 'succeeded',
       targetId: 't3_current',
       formNonce: 'nonce-current',
       userId: 't2_user',
@@ -734,7 +811,9 @@ describe('LedgerRepository', () => {
         config: DEFAULT_CONFIG,
       })
     ).resolves.toMatchObject({ status: 'created', activeTotal: 2 });
-    await expect(repo.getCachedActiveTotal('id:t2_user')).resolves.toBe(2);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(2);
 
     await expect(
       repo.reverseLedgerEntry({
@@ -746,7 +825,9 @@ describe('LedgerRepository', () => {
         nowMs,
       })
     ).resolves.toMatchObject({ status: 'reversed', activeTotal: 0 });
-    await expect(repo.getCachedActiveTotal('id:t2_user')).resolves.toBe(0);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(0);
   });
 
   it('does not index ID-key entries under username-derived keys', async () => {
@@ -807,6 +888,7 @@ describe('LedgerRepository', () => {
       store,
       buildEntry({
         entryId: 'entry-other-user',
+        status: 'succeeded',
         userId: 't2_other',
         userKey: 'id:t2_other',
         username: 'OtherUser',
@@ -830,7 +912,9 @@ describe('LedgerRepository', () => {
     });
 
     expect(result).toMatchObject({ status: 'reversed', activeTotal: 2 });
-    await expect(repo.getCachedActiveTotal('id:t2_user')).resolves.toBe(2);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(2);
   });
 
   it('returns the existing entry when a consumed nonce is replayed', async () => {
@@ -975,7 +1059,7 @@ describe('LedgerRepository', () => {
 
   it('reverses entries, updates totals, and clears the duplicate claim', async () => {
     const { repo, store } = createRepo();
-    const firstEntry = buildEntry({ originalPoints: 3 });
+    const firstEntry = buildEntry({ originalPoints: 3, status: 'succeeded' });
     await repo.saveFormNonce(buildNonce());
     await repo.createLedgerEntry({
       entry: firstEntry,
@@ -1005,9 +1089,9 @@ describe('LedgerRepository', () => {
         }),
       ])
     );
-    await expect(repo.getCachedActiveTotal(firstEntry.userKey)).resolves.toBe(
-      0
-    );
+    await expect(
+      repo.getCachedActiveTotal(firstEntry.userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(0);
     await expect(
       store.get(
         getDuplicateClaimKey({
@@ -1037,7 +1121,7 @@ describe('LedgerRepository', () => {
 
   it('allows the same moderator to reissue immediately after reversal', async () => {
     const { repo } = createRepo();
-    const firstEntry = buildEntry({ originalPoints: 3 });
+    const firstEntry = buildEntry({ originalPoints: 3, status: 'succeeded' });
     await repo.saveFormNonce(buildNonce());
     await repo.createLedgerEntry({
       entry: firstEntry,
@@ -2111,7 +2195,9 @@ describe('LedgerRepository', () => {
         nowMs
       )
     ).resolves.toBe(4);
-    await expect(repo.getCachedActiveTotal('id:t2_user')).resolves.toBe(4);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(4);
   });
 
   it('recalculates active totals without full ledger scans when decay bounds old entries', async () => {
@@ -2185,7 +2271,9 @@ describe('LedgerRepository', () => {
         'testsub'
       )
     ).resolves.toBe(3);
-    await expect(repo.getCachedActiveTotal('id:t2_user')).resolves.toBe(3);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(3);
   });
 
   it('rejects ledger entries from future schema versions', async () => {

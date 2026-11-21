@@ -85,6 +85,7 @@ export type CreateLedgerEntryResult =
         | 'nonce_expired'
         | 'nonce_context_mismatch'
         | 'nonce_consumed_without_entry'
+        | 'target_deleted'
         | 'transaction_conflict';
     };
 
@@ -139,7 +140,8 @@ export type ReverseLedgerEntryResult =
       entry: LedgerEntry;
       activeTotal: number;
     }
-  | { status: 'not_found' };
+  | { status: 'not_found' }
+  | { status: 'enforcement_in_progress' };
 
 export type CleanupLedgerRequest = {
   subredditName: string;
@@ -225,7 +227,15 @@ type ReverseLedgerEntryTransactionResult =
       status: 'already_reversed';
       entry: LedgerEntry;
     }
-  | { status: 'not_found' };
+  | { status: 'not_found' }
+  | { status: 'enforcement_in_progress' };
+
+type CachedActiveTotal = {
+  total: number;
+  decayAmount: number;
+  decayIntervalDays: number;
+  expiresAtMs: number;
+};
 
 const parseJson = <T>(raw: string | null): T | null =>
   raw === null ? null : (JSON.parse(raw) as T);
@@ -265,11 +275,24 @@ const targetDeleteScrubRecordKey = (
   targetKind: TargetKind,
   targetId: string
 ): string => `target_delete_scrub:${targetKind}:${targetId}`;
-const ACTIVE_TOTAL_PAGE_SIZE = 100;
+const targetDeletedKey = (targetId: string): string =>
+  `target:${targetId}:deleted`;
+const LEDGER_READ_BATCH_SIZE = 100;
 const ACTIVE_TOTAL_RECALC_ATTEMPTS = 3;
 const ACTIVE_TOTAL_CACHE_TTL_MS = 366 * MS_PER_DAY;
 const MAX_ENTRY_ORIGINAL_POINTS = 100;
 const TARGET_DELETE_SCRUB_PAGE_SIZE = 200;
+// Keep the marker beyond the lifetime of any in-flight enforcement request.
+const TARGET_DELETE_MARKER_TTL_MS = 60 * 60 * 1000;
+// Devvit Web requests run for at most 30 seconds. Allow for clock skew.
+const ENFORCEMENT_STALE_AFTER_MS = 60_000;
+
+export const isEnforcementInProgress = (
+  entry: Pick<LedgerEntry, 'status' | 'createdAtMs'>,
+  nowMs: number
+): boolean =>
+  entry.status === 'pending' &&
+  nowMs < entry.createdAtMs + ENFORCEMENT_STALE_AFTER_MS;
 
 const uniqueUserKeys = (userKeys: string[]): string[] =>
   Array.from(new Set(userKeys.map((userKey) => userKey.trim()).filter(Boolean)));
@@ -283,6 +306,11 @@ const getLedgerEntryPostIds = (entry: LedgerEntry): string[] =>
     ...(entry.targetPostId ? [entry.targetPostId] : []),
     ...(entry.targetKind === 'post' ? [entry.targetId] : []),
   ]);
+
+const getEntryDeletionKeys = (entry: LedgerEntry): string[] =>
+  uniqueUserKeys([entry.targetId, ...getLedgerEntryPostIds(entry)]).map(
+    targetDeletedKey
+  );
 
 const parseLedgerVersion = (raw: string | null): number => {
   const version = Number(raw);
@@ -578,10 +606,21 @@ export class LedgerRepository {
   private async getLedgerEntriesById(
     entryIds: string[]
   ): Promise<LedgerEntry[]> {
-    const entries = await Promise.all(
-      entryIds.map((entryId) => this.getLedgerEntry(entryId))
-    );
-    return entries.filter((entry): entry is LedgerEntry => entry !== null);
+    const entries: LedgerEntry[] = [];
+    for (
+      let offset = 0;
+      offset < entryIds.length;
+      offset += LEDGER_READ_BATCH_SIZE
+    ) {
+      const batch = entryIds.slice(offset, offset + LEDGER_READ_BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map((id) => this.getLedgerEntry(id))
+      );
+      entries.push(
+        ...results.filter((entry): entry is LedgerEntry => entry !== null)
+      );
+    }
+    return entries;
   }
 
   async getTargetLedgerPage(
@@ -654,28 +693,28 @@ export class LedgerRepository {
 
       const scopedSubredditName = subredditName;
       const perKeyScopedLimit = Math.max(0, offset) + limit;
-      const pageSize = Math.max(25, perKeyScopedLimit);
+      const pageSize = Math.max(
+        25,
+        Math.min(LEDGER_READ_BATCH_SIZE, perKeyScopedLimit)
+      );
       for (const userKey of uniqueKeys) {
         let readOffset = 0;
         let scopedEntryCount = 0;
         while (scopedEntryCount < perKeyScopedLimit) {
-          const page = await this.getUserLedgerPage(
-            userKey,
+          const entryIds = await this.store.zRange(
+            userLedgerKey(userKey),
             readOffset,
-            pageSize
+            readOffset + pageSize - 1,
+            { reverse: true }
           );
-          if (page.length === 0) {
-            break;
-          }
-
-          for (const entry of page) {
+          for (const entry of await this.getLedgerEntriesById(entryIds)) {
             if (isEntryForSubreddit(entry, scopedSubredditName)) {
               scopedEntryCount += 1;
               entriesById.set(entry.entryId, entry);
             }
           }
 
-          if (page.length < pageSize) {
+          if (entryIds.length < pageSize) {
             break;
           }
 
@@ -707,9 +746,35 @@ export class LedgerRepository {
       : scopedEntries.slice(offset, offset + limit);
   }
 
-  async getCachedActiveTotal(userKey: string): Promise<number | null> {
-    const rawTotal = await this.store.get(activeTotalKey(userKey));
-    return rawTotal === null ? null : Number(rawTotal);
+  async getCachedActiveTotal(
+    userKey: string,
+    config: StrikeLedgerConfig,
+    nowMs: number
+  ): Promise<number | null> {
+    const raw = await this.store.get(activeTotalKey(userKey));
+    // Previous releases stored a bare number without a decay boundary.
+    if (!raw?.startsWith('{')) {
+      return null;
+    }
+
+    let cache: CachedActiveTotal | null;
+    try {
+      cache = parseJson<CachedActiveTotal>(raw);
+    } catch {
+      return null;
+    }
+    if (
+      !cache ||
+      !Number.isSafeInteger(cache.total) ||
+      cache.total < 0 ||
+      !Number.isFinite(cache.expiresAtMs) ||
+      cache.expiresAtMs <= nowMs ||
+      cache.decayAmount !== config.decayAmount ||
+      cache.decayIntervalDays !== config.decayIntervalDays
+    ) {
+      return null;
+    }
+    return cache.total;
   }
 
   async resolveExistingLedgerSubmission(
@@ -832,6 +897,12 @@ export class LedgerRepository {
             return { status: 'duplicate', existingEntry: duplicateEntry };
           }
 
+          for (const key of getEntryDeletionKeys(request.entry)) {
+            if ((await this.store.get(key)) !== null) {
+              return { status: 'blocked', reason: 'target_deleted' };
+            }
+          }
+
           await this.writePendingEntry(request, nonce.record);
 
           return { status: 'created', entry: request.entry };
@@ -878,6 +949,10 @@ export class LedgerRepository {
             status: 'already_reversed',
             entry,
           };
+        }
+
+        if (isEnforcementInProgress(entry, request.nowMs)) {
+          return { status: 'enforcement_in_progress' };
         }
 
         const duplicateClaimKey = getDuplicateClaimKey({
@@ -1325,13 +1400,30 @@ export class LedgerRepository {
         config,
         nowMs
       );
+      const intervalMs = getDecayIntervalMs(config);
+      let expiresAtMs = nowMs + ACTIVE_TOTAL_CACHE_TTL_MS;
+      for (const entry of entries) {
+        if (calculateActivePoints(entry, config, nowMs) > 0) {
+          const ageMs = Math.max(0, nowMs - entry.createdAtMs);
+          const nextStep = Math.floor(ageMs / intervalMs) + 1;
+          expiresAtMs = Math.min(
+            expiresAtMs,
+            entry.createdAtMs + nextStep * intervalMs
+          );
+        }
+      }
+      const cache: CachedActiveTotal = {
+        total: activeTotal,
+        decayAmount: config.decayAmount,
+        decayIntervalDays: config.decayIntervalDays,
+        expiresAtMs,
+      };
       if (
         await this.cacheActiveTotalIfLedgerStable(
           cacheUserKey,
-          activeTotal,
+          cache,
           sourceUserKeys,
-          afterVersions,
-          nowMs
+          afterVersions
         )
       ) {
         return activeTotal;
@@ -1370,7 +1462,7 @@ export class LedgerRepository {
         const page = await this.getUserLedgerPage(
           userKey,
           offset,
-          ACTIVE_TOTAL_PAGE_SIZE
+          LEDGER_READ_BATCH_SIZE
         );
         if (page.length === 0) {
           break;
@@ -1384,14 +1476,14 @@ export class LedgerRepository {
 
         const oldestEntry = page.at(-1);
         if (
-          page.length < ACTIVE_TOTAL_PAGE_SIZE ||
+          page.length < LEDGER_READ_BATCH_SIZE ||
           !oldestEntry ||
           oldestEntry.createdAtMs <= cutoffMs
         ) {
           break;
         }
 
-        offset += ACTIVE_TOTAL_PAGE_SIZE;
+        offset += LEDGER_READ_BATCH_SIZE;
       }
     }
 
@@ -1418,15 +1510,15 @@ export class LedgerRepository {
   private async bumpUserLedgerVersions(userKeys: string[]): Promise<void> {
     for (const userKey of uniqueUserKeys(userKeys)) {
       await this.store.incrBy(userLedgerVersionKey(userKey), 1);
+      await this.store.del(activeTotalKey(userKey));
     }
   }
 
   private async cacheActiveTotalIfLedgerStable(
     userKey: string,
-    activeTotal: number,
+    cache: CachedActiveTotal,
     sourceUserKeys: string[],
-    expectedVersions: Map<string, number>,
-    nowMs: number
+    expectedVersions: Map<string, number>
   ): Promise<boolean> {
     try {
       return await this.store.runTransaction(
@@ -1441,8 +1533,8 @@ export class LedgerRepository {
             return false;
           }
 
-          await this.store.set(activeTotalKey(userKey), String(activeTotal), {
-            expiresAtMs: nowMs + ACTIVE_TOTAL_CACHE_TTL_MS,
+          await this.store.set(activeTotalKey(userKey), JSON.stringify(cache), {
+            expiresAtMs: cache.expiresAtMs,
           });
           return true;
         }
@@ -1452,7 +1544,7 @@ export class LedgerRepository {
         'ledger.active_total_cache_failed',
         {
           userKey,
-          activeTotal,
+          activeTotal: cache.total,
         },
         error
       );
@@ -1483,6 +1575,7 @@ export class LedgerRepository {
         submittedAtMs: request.submittedAtMs - RETRY_WINDOW_MS,
       }),
       ledgerEntryKey(request.entry.entryId),
+      ...getEntryDeletionKeys(request.entry),
     ];
   }
 
@@ -1851,8 +1944,12 @@ export class LedgerRepository {
     record: TargetDeleteScrubRecord
   ): Promise<void> {
     const pendingKey = targetDeleteScrubPendingKey();
-    await this.store.runTransaction([recordKey], async () => {
+    const deletedKey = targetDeletedKey(record.targetId);
+    await this.store.runTransaction([recordKey, deletedKey], async () => {
       await this.store.set(recordKey, JSON.stringify(record));
+      await this.store.set(deletedKey, String(record.deletedAtMs), {
+        expiresAtMs: record.updatedAtMs + TARGET_DELETE_MARKER_TTL_MS,
+      });
       await this.store.zAdd(pendingKey, {
         member: recordKey,
         score: record.updatedAtMs,

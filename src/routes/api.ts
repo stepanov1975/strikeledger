@@ -11,7 +11,10 @@ import {
 } from '../core/domain';
 import { getUserKey } from '../core/identity';
 import { runLedgerCleanup } from '../core/ledgerCleanup';
-import { LedgerRepository } from '../core/ledgerRepository';
+import {
+  isEnforcementInProgress,
+  LedgerRepository,
+} from '../core/ledgerRepository';
 import { logInfo, logWarn, type LogDetails } from '../core/logging';
 import { calculateActivePoints } from '../core/scoring';
 import { executeReversalSideEffects } from '../core/sideEffects';
@@ -20,7 +23,6 @@ import { getModeratorAccess, type ModeratorAccess } from './permissions';
 export const api = new Hono();
 
 const HISTORY_PAGE_SIZE = 25;
-const MAX_HISTORY_OFFSET = 500;
 const INLINE_PROFILE_SUMMARY_ENTRY_LIMIT = 25;
 const SELF_HISTORY_LIMIT = 25;
 
@@ -84,7 +86,9 @@ const parseHistoryOffset = (value: string | undefined): number | null => {
   }
 
   const offset = Number(value);
-  return Number.isInteger(offset) && offset >= 0 && offset <= MAX_HISTORY_OFFSET
+  return Number.isSafeInteger(offset) &&
+    offset >= 0 &&
+    offset <= Number.MAX_SAFE_INTEGER - HISTORY_PAGE_SIZE - 1
     ? offset
     : null;
 };
@@ -288,6 +292,7 @@ const serializeEntry = (
   moderatorUsername: entry.moderatorUsername,
   createdAtMs: entry.createdAtMs,
   status: entry.status,
+  enforcementInProgress: isEnforcementInProgress(entry, nowMs),
   sideEffects: entry.sideEffects,
   publicCommentId: entry.publicCommentId,
   modNoteId: entry.modNoteId,
@@ -350,11 +355,14 @@ const buildProfileSummary = (
     (entry) => entry.status === 'reversed'
   ).length;
   const removalsByRule = entries
-    .filter((entry) => entry.action === 'warn_remove')
-    .reduce<Record<string, number>>((counts, entry) => {
-      counts[entry.ruleLabel] = (counts[entry.ruleLabel] ?? 0) + 1;
-      return counts;
-    }, {});
+    .filter((entry) => entry.sideEffects.remove === 'succeeded')
+    .reduce<Record<string, number>>(
+      (counts, entry) => {
+        counts[entry.ruleLabel] = (counts[entry.ruleLabel] ?? 0) + 1;
+        return counts;
+      },
+      Object.create(null) as Record<string, number>
+    );
 
   return {
     activeTotal,
@@ -453,14 +461,16 @@ api.get('/inline-profile-preview', async (c) => {
 
   const profileContext = { ...context, userKey: context.userKey };
   const config = await configRepository.getConfig();
+  const nowMs = Date.now();
   const activeTotal = await ledgerRepository.getCachedActiveTotal(
-    profileContext.userKey
+    profileContext.userKey,
+    config,
+    nowMs
   );
   if (activeTotal === null) {
     return c.json(unavailable);
   }
 
-  const nowMs = Date.now();
   const userKeys = getContextUserKeys(profileContext);
   const rawPreviewEntries = await ledgerRepository.getUserLedgerPageForKeys(
     userKeys,
@@ -604,14 +614,14 @@ api.get('/history', async (c) => {
       ? await ledgerRepository.getUserLedgerPageForKeys(
           userKeys,
           offset,
-          HISTORY_PAGE_SIZE,
+          HISTORY_PAGE_SIZE + 1,
           apiAccess.subredditName
         )
       : context.targetId
         ? await ledgerRepository.getTargetLedgerPage(
             context.targetId,
             offset,
-            HISTORY_PAGE_SIZE,
+            HISTORY_PAGE_SIZE + 1,
             apiAccess.subredditName
           )
         : [];
@@ -643,11 +653,10 @@ api.get('/history', async (c) => {
     canReverse: apiAccess.access.canEnforce,
     canAddReversalModNote:
       config.nativeModNotesEnabled && config.reversalNativeModNotesEnabled,
-    entries: entries.map((entry) => serializeEntry(entry, nowMs, config)),
-    nextOffset:
-      entries.length === HISTORY_PAGE_SIZE && nextOffset <= MAX_HISTORY_OFFSET
-        ? nextOffset
-        : null,
+    entries: entries
+      .slice(0, HISTORY_PAGE_SIZE)
+      .map((entry) => serializeEntry(entry, nowMs, config)),
+    nextOffset: entries.length > HISTORY_PAGE_SIZE ? nextOffset : null,
   });
 });
 
@@ -1019,6 +1028,15 @@ api.post('/reverse', async (c) => {
       entryId,
     });
     return c.json({ error: 'not_found' }, 404);
+  }
+
+  if (result.status === 'enforcement_in_progress') {
+    logWarn('api.reverse.enforcement_in_progress', {
+      subredditName: apiAccess.subredditName,
+      moderatorUsername: apiAccess.access.username,
+      entryId,
+    });
+    return c.json({ error: 'enforcement_in_progress' }, 409);
   }
 
   if (result.status === 'already_reversed') {

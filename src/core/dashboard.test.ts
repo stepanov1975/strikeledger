@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DASHBOARD_CONTEXT_TTL_MS,
   DashboardRepository,
@@ -132,5 +132,31 @@ describe('DashboardRepository', () => {
       view: 'profile',
       contextToken: 'view-token',
     });
+  });
+
+  it('reads and consumes the most recent launch inside one watched transaction', async () => {
+    const { repo, store } = createRepo();
+    const record = {
+      subredditName: 'testsub',
+      moderatorUsername: 'mod-a',
+      ...createExpiringTimes(nowMs),
+    };
+    await repo.saveDashboardBootstrap({
+      ...record, view: 'history', contextToken: 'first',
+    });
+    const runTransaction = store.runTransaction.bind(store);
+    vi.spyOn(store, 'runTransaction').mockImplementationOnce(async (keys, consume) => {
+      await repo.saveDashboardBootstrap({
+        ...record, view: 'profile', contextToken: 'latest',
+      });
+      return runTransaction(keys, consume);
+    });
+
+    await expect(repo.consumeDashboardBootstrap('testsub', 'mod-a'))
+      .resolves.toMatchObject({ view: 'profile', contextToken: 'latest' });
+    expect(store.transactionWatchKeys).toContainEqual([
+      'dashboard_bootstrap:testsub:mod-a',
+    ]);
+    await expect(repo.getDashboardBootstrap('testsub', 'mod-a')).resolves.toBeNull();
   });
 });

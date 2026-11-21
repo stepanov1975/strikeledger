@@ -160,16 +160,7 @@ export class DashboardRepository {
   ): Promise<DashboardBootstrapRecord | null> {
     const key = dashboardBootstrapKey(subredditName, moderatorUsername);
     const record = parseJson<DashboardBootstrapRecord>(await this.store.get(key));
-    if (!record) {
-      return null;
-    }
-
-    if (isExpired(record)) {
-      await this.store.del(key);
-      return null;
-    }
-
-    return record;
+    return record && !isExpired(record) ? record : null;
   }
 
   async consumeDashboardBootstrap(
@@ -177,12 +168,14 @@ export class DashboardRepository {
     moderatorUsername: string
   ): Promise<DashboardBootstrapRecord | null> {
     const key = dashboardBootstrapKey(subredditName, moderatorUsername);
-    const record = parseJson<DashboardBootstrapRecord>(await this.store.get(key));
-
-    if (record) {
-      await this.store.del(key);
-    }
-
-    return record && !isExpired(record) ? record : null;
+    return this.store.runTransaction([key], async () => {
+      const record = parseJson<DashboardBootstrapRecord>(
+        await this.store.get(key)
+      );
+      if (record) {
+        await this.store.del(key);
+      }
+      return record && !isExpired(record) ? record : null;
+    });
   }
 }

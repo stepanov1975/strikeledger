@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONFIG } from './config';
 import {
   ACTION_LABELS,
@@ -1232,6 +1232,53 @@ describe('LedgerRepository', () => {
       .resolves.toEqual([]);
   });
 
+  it('scrubs legacy post entries while preserving target History', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't3_legacy';
+    const entry = buildEntry({ targetId });
+    await seedEntry(store, entry);
+    await store.zRem(`post:${targetId}:entries`, [entry.entryId]);
+
+    await expect(repo.markTargetDeleted({
+      targetId,
+      targetKind: 'post',
+      deletedAtMs: nowMs,
+    })).resolves.toEqual({ scanned: 1, updated: 1, remaining: 0 });
+    await expect(repo.getTargetLedgerPage(targetId, 0, 25, 'testsub'))
+      .resolves.toMatchObject([
+        { entryId: entry.entryId, targetPermalink: '', targetDeletedAtMs: nowMs },
+      ]);
+  });
+
+  it('recovers a deleted target after the first scrub write fails', async () => {
+    const { repo, store } = createRepo();
+    const entry = buildEntry();
+    await seedEntry(store, entry);
+    const runTransaction = store.runTransaction.bind(store);
+    const transaction = vi.spyOn(store, 'runTransaction');
+    transaction.mockImplementation(async (keys, operation) => {
+      if (keys.includes(`ledger_entry:${entry.entryId}`)) {
+        transaction.mockRestore();
+        throw new Error('Redis unavailable');
+      }
+      return runTransaction(keys, operation);
+    });
+
+    await expect(repo.markTargetDeleted({
+      targetId: entry.targetId,
+      targetKind: 'post',
+      deletedAtMs: nowMs,
+    })).rejects.toThrow('Redis unavailable');
+    await expect(repo.continueTargetDeletedScrub({
+      nowMs,
+      maxTargets: 1,
+      maxEntriesPerTarget: 1,
+    })).resolves.toMatchObject({ targets: 1, updated: 1, remainingTargets: 0 });
+    await expect(repo.getLedgerEntry(entry.entryId)).resolves.toMatchObject({
+      targetPermalink: '',
+    });
+  });
+
   it('restores the target History index for comments scrubbed by older versions', async () => {
     const { repo, store } = createRepo();
     const entry = buildEntry({
@@ -1779,6 +1826,37 @@ describe('LedgerRepository', () => {
 
     expect(result).toEqual({ scanned: 1, deleted: 0 });
     expect(await repo.getLedgerEntry('recently-reversed')).not.toBeNull();
+  });
+
+  it('keeps an entry reversed between the retention scan and the delete transaction', async () => {
+    const { repo, store } = createRepo();
+    const entry = buildEntry({ createdAtMs: nowMs - 400 * MS_PER_DAY });
+    await seedEntry(store, entry);
+    const runTransaction = store.runTransaction.bind(store);
+    vi.spyOn(store, 'runTransaction').mockImplementationOnce(async (keys, remove) => {
+      const result = await repo.reverseLedgerEntry({
+        entryId: entry.entryId,
+        reversedAtMs: nowMs,
+        reversedBy: 'mod-b',
+        reversalReason: 'issued in error',
+        config: DEFAULT_CONFIG,
+        nowMs,
+      });
+      expect(result.status).toBe('reversed');
+      return runTransaction(keys, remove);
+    });
+
+    await expect(repo.cleanupLedger({
+      config: DEFAULT_CONFIG,
+      maxEntries: 10,
+      nowMs,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    })).resolves.toEqual({ scanned: 1, deleted: 0 });
+    await expect(repo.getLedgerEntry(entry.entryId)).resolves.toMatchObject({
+      status: 'reversed',
+      reversedAtMs: nowMs,
+    });
   });
 
   it('deletes per-user ledger metadata when cleanup removes the last user entry', async () => {

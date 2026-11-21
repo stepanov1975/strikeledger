@@ -139,6 +139,8 @@ describe('dashboard startup', () => {
       const rules = [
         { id: 'rule-1', label: 'Rule 1 - Harassment', enabled: true, pointOverrides: { warn: 9 } },
         { id: 'rule-2', label: 'Rule 2 - Spam', enabled: true, pointOverrides: { warn: 2 } },
+        { id: 'rule-3', label: 'Rule 3 - 18+ only', enabled: true, pointOverrides: { warn: 3 } },
+        { id: 'rule-4', label: 'Rule 4 - 21+ only', enabled: true, pointOverrides: { warn: 4 } },
       ];
       vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
         switch (String(input)) {
@@ -149,6 +151,8 @@ describe('dashboard startup', () => {
               rules: [
                 { id: 'rule-1', label: 'Rule 1 - Spam', redditShortName: 'Spam' },
                 { id: 'rule-2', label: 'Rule 2 - Harassment', redditShortName: 'Harassment' },
+                { id: 'rule-3', label: 'Rule 3 - 21+ only', redditShortName: 'Rule 3: 21+ only' },
+                { id: 'rule-4', label: 'Rule 4 - 18+ only', redditShortName: '18+ only' },
               ],
             });
           default:
@@ -174,6 +178,8 @@ describe('dashboard startup', () => {
       )).toEqual([
         ['rule-2', 'Rule 1 - Spam', '2'],
         ['rule-1', 'Rule 2 - Harassment', '9'],
+        ['rule-4', 'Rule 3 - 21+ only', '4'],
+        ['rule-3', 'Rule 4 - 18+ only', '3'],
       ]);
     }
   );

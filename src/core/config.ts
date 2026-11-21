@@ -16,6 +16,14 @@ export type ConfigValidationIssue = {
   message: string;
 };
 
+const RULE_NUMBER_PREFIX =
+  /^(?:rule\s*\d+(?:\s*[-:)]\s*|\.(?!\d)\s*|\s+)|\d+\s*[-:.)]\s+)/i;
+
+export const getUnnumberedRuleLabel = (label: string): string => {
+  const trimmed = label.trim();
+  return trimmed.replace(RULE_NUMBER_PREFIX, '').trim() || trimmed;
+};
+
 export const DEFAULT_PUBLIC_COMMENT_TEMPLATE =
   'Moderator notice: this content violates {ruleLabel}. {actionEffect} Target: {targetPermalink}';
 

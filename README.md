@@ -218,7 +218,7 @@ StrikeLedger stores ledger history, active-total caches, dashboard records, and 
 
 The app runs an hourly cleanup job. Cleanup deletes old reversed entries and old entries that have no active points; entries that still contribute active points are kept. The default cleanup retention window is 365 days, and Admin users can run the same cleanup from the dashboard.
 
-The app runs an hourly account deletion check. If a Reddit profile is unavailable, StrikeLedger checks a recent warning or reversal Modmail notice for Reddit's deletion status. It removes the user's ledger and identifying data when the notice confirms deletion for the same account. If the check cannot confirm deletion, the records remain subject to normal retention.
+The app runs an hourly account deletion check. If a Reddit profile is unavailable, StrikeLedger checks warning and reversal Modmail notices for Reddit's deletion status. The search can continue across scheduled runs. It removes the user's ledger and identifying data when a notice confirms deletion for the same account. If the check cannot confirm deletion, the records remain subject to normal retention.
 
 Reddit delete-event triggers are also part of the compliance path. `onPostDelete` and `onCommentDelete` scrub stored target permalinks because Reddit permalinks can include author-identifying or content-derived URL text. They keep the moderation audit entry but clear the permalink and record when the target was deleted.
 

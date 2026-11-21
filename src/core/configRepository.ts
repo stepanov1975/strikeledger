@@ -171,10 +171,11 @@ export class ConfigRepository {
           nextConfig,
           nativeSettings
         );
-        const issues = [
-          ...validateRuleIdImmutability(currentConfig, nextConfig),
-          ...validateConfig(effectiveNextConfig),
-        ];
+        const validationIssues = validateConfig(effectiveNextConfig);
+        const issues =
+          validationIssues.length > 0
+            ? validationIssues
+            : validateRuleIdImmutability(currentConfig, nextConfig);
         if (issues.length > 0) {
           return { status: 'invalid', issues };
         }

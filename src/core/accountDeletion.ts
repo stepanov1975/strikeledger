@@ -31,7 +31,11 @@ export type AccountDeletionRunResult = AccountDeletionOptions & {
   stoppedEarly?: true;
 };
 
-export type AccountState = 'existing' | 'unconfirmed' | 'deleted';
+export type AccountState =
+  | 'existing'
+  | 'unconfirmed'
+  | 'unconfirmed_more'
+  | 'deleted';
 
 export type RunAccountDeletionCheckRequest = {
   ledgerRepository: LedgerRepository;
@@ -156,7 +160,10 @@ export const runAccountDeletionCheck = async ({
         );
       remainingEntryBudget -= cleanupResult.scanned;
       if (cleanupResult.remaining > 0) {
-        if (cleanupResult.scanned >= cleanupBudget) {
+        if (
+          state === 'unconfirmed_more' ||
+          cleanupResult.scanned >= cleanupBudget
+        ) {
           await ledgerRepository.markTrackedUserRetrySoon(
             userId,
             nowMs,

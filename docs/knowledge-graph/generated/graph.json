@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T12:44:51.123Z",
+  "generatedAt": "2026-11-21T13:01:24.405Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1451,6 +1451,7 @@
       "imports": [
         "src/client/compactEntryRows.ts",
         "src/client/dashboardLaunch.ts",
+        "src/core/config.ts",
         "src/core/domain.ts"
       ],
       "tests": [
@@ -1618,6 +1619,7 @@
         "MAX_POINT_VALUE",
         "getMaxDecayIntervalDays",
         "getRulePoints",
+        "getUnnumberedRuleLabel",
         "validateConfig"
       ],
       "imports": [
@@ -2194,6 +2196,7 @@
       "kind": "module",
       "layer": "core",
       "exports": [
+        "accountDeletionNoticeOffsetKey",
         "confirmedAccountDeletionKey",
         "formNonceKey",
         "trackedUsersKey",
@@ -2252,6 +2255,7 @@
         "api"
       ],
       "imports": [
+        "src/core/config.ts",
         "src/core/configRepository.ts",
         "src/core/dashboard.ts",
         "src/core/devvitRedisStore.ts",
@@ -4338,6 +4342,11 @@
     },
     {
       "from": "src/client/dashboard.ts",
+      "to": "src/core/config.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboard.ts",
       "to": "src/core/domain.ts",
       "kind": "imports"
     },
@@ -4714,6 +4723,11 @@
     {
       "from": "src/routes/api.test.ts",
       "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/api.ts",
+      "to": "src/core/config.ts",
       "kind": "imports"
     },
     {

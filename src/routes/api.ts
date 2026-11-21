@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { reddit, redis, settings } from '@devvit/web/server';
+import { getUnnumberedRuleLabel } from '../core/config';
 import { ConfigRepository } from '../core/configRepository';
 import { DashboardRepository, type ViewContextRecord } from '../core/dashboard';
 import { DevvitRedisStore } from '../core/devvitRedisStore';
@@ -109,14 +110,8 @@ const parseUserIdInput = (rawUserKey: string | null): string | null => {
 const trimUsernamePrefix = (username: string): string =>
   username.trim().replace(/^u\//i, '');
 
-const trimRulePrefix = (label: string): string =>
-  label
-    .trim()
-    .replace(/^(?:rule\s*)?\d+(?!\.\d)\s*[-:.)]?\s*/i, '')
-    .trim();
-
 const buildImportedRuleLabel = (shortName: string, index: number): string => {
-  const name = trimRulePrefix(shortName) || shortName.trim();
+  const name = getUnnumberedRuleLabel(shortName);
   const ruleNumber = index + 1;
 
   return name ? `Rule ${ruleNumber} - ${name}` : `Rule ${ruleNumber}`;

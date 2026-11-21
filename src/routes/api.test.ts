@@ -885,6 +885,28 @@ describe('api routes', () => {
     });
   });
 
+  it('preserves digits that belong to Reddit rule names', async () => {
+    const names = ['18+ only', '21+ only', '2.1 Standards', '12. Be kind'];
+    const { api } = await loadApi(['all'], {
+      redditRules: names.map((shortName, priority) => ({
+        shortName,
+        description: '',
+        kind: 'all',
+        violationReason: shortName,
+        priority,
+      })),
+    });
+
+    const response = await api.request('/settings/reddit-rules');
+    const body = await response.json();
+    expect(body.rules.map(({ label }: { label: string }) => label)).toEqual([
+      'Rule 1 - 18+ only',
+      'Rule 2 - 21+ only',
+      'Rule 3 - 2.1 Standards',
+      'Rule 4 - Be kind',
+    ]);
+  });
+
   it('reads compact self summary for logged-in non-moderators', async () => {
     const { api, redis } = await loadApi([]);
     const createdAtMs = Date.now();

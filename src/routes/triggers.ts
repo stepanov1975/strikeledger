@@ -23,6 +23,7 @@ const placeholderTriggerRoutes = [
 ] as const;
 
 const successResponse: TriggerResponse = { status: 'success' };
+const DELETE_SCRUB_RUNTIME_MS = 10_000;
 
 const parseDeletedAtMs = (deletedAt: string | undefined): number => {
   if (!deletedAt) {
@@ -53,6 +54,7 @@ triggers.post('/on-post-delete', async (c) => {
       targetKind: 'post',
       ...(input.subreddit?.name ? { subredditName: input.subreddit.name } : {}),
       deletedAtMs: parseDeletedAtMs(input.deletedAt),
+      maxRuntimeMs: DELETE_SCRUB_RUNTIME_MS,
     });
     logInfo('trigger.post_delete.scrubbed', {
       subredditName: input.subreddit?.name,
@@ -75,6 +77,7 @@ triggers.post('/on-comment-delete', async (c) => {
       targetKind: 'comment',
       ...(input.subreddit?.name ? { subredditName: input.subreddit.name } : {}),
       deletedAtMs: parseDeletedAtMs(input.deletedAt),
+      maxRuntimeMs: DELETE_SCRUB_RUNTIME_MS,
     });
     logInfo('trigger.comment_delete.scrubbed', {
       subredditName: input.subreddit?.name,

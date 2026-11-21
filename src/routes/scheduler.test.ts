@@ -418,6 +418,58 @@ describe('scheduler routes', () => {
     );
   });
 
+  it('looks past newer entries and tries both notices when confirming deletion', async () => {
+    const nowMs = Date.UTC(2026, 0, 1);
+    const hourMs = 60 * 60 * 1000;
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const { reddit, redis, schedulerRoutes } = await loadScheduler();
+    reddit.getUserById.mockResolvedValue(undefined);
+    reddit.modMail.getConversation
+      .mockRejectedValueOnce(new Error('Notice unavailable'))
+      .mockResolvedValueOnce({
+        conversation: { participant: { id: 't2_user', isDeleted: true } },
+      });
+
+    const oldMs = nowMs - 48 * hourMs;
+    for (let index = 0; index <= 25; index += 1) {
+      const entry = buildEntry(oldMs + index, {
+        entryId: `entry-${index}`,
+        ...(index === 0
+          ? { userNoticeId: 'unavailable', reversalUserNoticeId: 'confirming' }
+          : {}),
+      });
+      await redis.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
+      await redis.zAdd('user:id:t2_user:ledger', {
+        member: entry.entryId,
+        score: entry.createdAtMs,
+      });
+    }
+    await redis.zAdd('users:tracked', { member: 't2_user', score: oldMs });
+
+    const request = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'accountDeletionCheck' }),
+    };
+    const runCheck = () => schedulerRoutes.request('/account-deletion-check', request);
+    expect((await runCheck()).status).toBe(200);
+    expect(reddit.modMail.getConversation).not.toHaveBeenCalled();
+    expect(redis.values.has('ledger_entry:entry-0')).toBe(true);
+    for (let run = 1; run <= 6 && redis.values.has('ledger_entry:entry-0'); run += 1) {
+      vi.setSystemTime(nowMs + run * hourMs);
+      expect((await runCheck()).status).toBe(200);
+    }
+
+    expect(reddit.modMail.getConversation.mock.calls).toEqual([
+      [{ conversationId: 'unavailable', markRead: false }],
+      [{ conversationId: 'confirming', markRead: false }],
+    ]);
+    expect(redis.values.has('ledger_entry:entry-0')).toBe(false);
+    expect(redis.values.has('account_deletion_notice_offset:t2_user')).toBe(false);
+    expect(await redis.zRange('users:tracked', 0, -1)).toEqual([]);
+  });
+
   it('registers scheduled tasks in Devvit config', () => {
     const config = JSON.parse(readFileSync('devvit.json', 'utf8')) as {
       scheduler?: {

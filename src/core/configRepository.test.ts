@@ -161,6 +161,24 @@ describe('ConfigRepository', () => {
     ).resolves.not.toBeNull();
   });
 
+  it('reports a null imported rule as a field validation error', async () => {
+    const { repo, store } = createRepo();
+    const nextConfig = JSON.parse(JSON.stringify({ ...DEFAULT_CONFIG, rules: [null] }));
+
+    await expect(repo.saveConfig({
+      expectedRevision: DEFAULT_CONFIG.revision,
+      nextConfig,
+      moderatorUsername: 'mod-a',
+      timestampMs: nowMs,
+    })).resolves.toMatchObject({
+      status: 'invalid',
+      issues: expect.arrayContaining([
+        { path: 'rules.0', message: 'Rule must be an object.' },
+      ]),
+    });
+    await expect(store.get('config')).resolves.toBeNull();
+  });
+
   it('ignores native-owned fields submitted through the admin save path', async () => {
     const { repo } = createRepo({ warnPoints: 7 });
 

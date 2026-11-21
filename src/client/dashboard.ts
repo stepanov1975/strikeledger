@@ -5,6 +5,7 @@ import {
   requestExpandedMode,
 } from '@devvit/client';
 import { buildCompactEntryRow } from './compactEntryRows';
+import { getUnnumberedRuleLabel } from '../core/config';
 import {
   ACTION_LABELS,
   STRIKE_ACTIONS,
@@ -1190,11 +1191,7 @@ const collectRule = (row: HTMLElement): RuleConfig => {
 };
 
 const normalizeRuleMatchValue = (value: string): string =>
-  value
-    .trim()
-    .replace(/\s+/g, ' ')
-    .toLowerCase()
-    .replace(/^rule \d+(?: - |$)/, '');
+  getUnnumberedRuleLabel(value).replace(/\s+/g, ' ').toLowerCase();
 
 const importedRuleToConfig = (rule: ImportedRedditRule): RuleConfig => ({
   id: rule.id,
@@ -1246,7 +1243,7 @@ const mergeImportedRules = (
   const importedNames = new Set<string>();
   const matched = new Set<RuleConfig>();
   const merged = importedRules.flatMap((rule) => {
-    const name = normalizeRuleMatchValue(rule.label);
+    const name = normalizeRuleMatchValue(rule.redditShortName);
     const matches = currentRules.filter(
       (existing) => normalizeRuleMatchValue(existing.label) === name
     );

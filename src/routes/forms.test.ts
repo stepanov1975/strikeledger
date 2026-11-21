@@ -63,3 +63,31 @@ describe('forms helpers', () => {
     expect(toast).not.toContain('one or more Reddit side effects');
   });
 });
+
+describe('enforcement form route', () => {
+  it.each(['null', '[]', '"fields"', '{'])(
+    'handles invalid form payload %s without reading configuration',
+    async (body) => {
+      vi.resetModules();
+      const getAll = vi.fn(async () => ({}));
+      vi.doMock('@devvit/web/server', () => ({
+        reddit: {},
+        redis: {},
+        settings: { getAll },
+      }));
+      const { forms } = await import('./forms');
+
+      const response = await forms.request('/enforcement-submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        showToast: 'StrikeLedger form is missing required fields.',
+      });
+      expect(getAll).not.toHaveBeenCalled();
+    }
+  );
+});

@@ -11,6 +11,23 @@ import {
 import { settingsValidators } from './settingsValidators';
 
 describe('settings validators', () => {
+  it.each([
+    ['/validate-points', 'null', 'Point value must be an integer.'],
+    ['/validate-decay-amount', '{', 'Decay amount must be an integer.'],
+    ['/validate-days', 'null', 'Day value must be an integer.'],
+    ['/validate-public-template', '{', 'Template is required.'],
+    ['/validate-private-template', 'null', 'Template is required.'],
+  ])('returns a validation result for an invalid body on %s', async (path, body, error) => {
+    const response = await settingsValidators.request(path, {
+      method: 'POST',
+      body,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: false, error });
+  });
+
   it('accepts valid integer settings', async () => {
     const response = await settingsValidators.request('/validate-points', {
       method: 'POST',

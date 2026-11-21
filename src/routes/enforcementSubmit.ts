@@ -11,6 +11,7 @@ import {
 } from '../core/domain';
 import {
   buildLedgerEntry,
+  enforcementRuleOptionLabel,
   findEnabledRule,
   normalizeSelectValue,
   type TargetSnapshot,
@@ -23,6 +24,7 @@ import type {
 import { logError, logInfo, logWarn, type LogDetails } from '../core/logging';
 import {
   executeSideEffects,
+  persistFinalSideEffects,
   type ExecuteSideEffectsInput,
   type SideEffectRedditClient,
 } from '../core/sideEffects';
@@ -68,6 +70,7 @@ export type EnforcementSubmitDependencies = {
   >;
   configRepository: Pick<ConfigRepository, 'getConfig'>;
   reddit: EnforcementSubmitRedditClient;
+  getCurrentSubredditName: () => Promise<string>;
   nowMs?: () => number;
   createEntryId?: () => string;
   executeSideEffects?: (input: ExecuteSideEffectsInput) => Promise<LedgerEntry>;
@@ -282,25 +285,32 @@ export const failedSideEffectLabels = (sideEffects: SideEffects): string[] => {
 
 export const formatCreatedToast = (
   entry: LedgerEntry,
-  activeTotal: number,
+  activeTotal: number | null,
   wasIdempotent = false
 ): string => {
   const prefix = wasIdempotent ? 'Strike already recorded' : 'Strike recorded';
+  const total =
+    activeTotal === null
+      ? 'Active total is unavailable.'
+      : `Active total: ${activeTotal}.`;
+  if (activeTotal === null && !wasIdempotent) {
+    return `${prefix}. ${total} StrikeLedger stopped before Reddit actions.`;
+  }
   if (entry.status === 'partial') {
     const failedLabels = failedSideEffectLabels(entry.sideEffects);
     const detail =
       failedLabels.length > 0
         ? failedLabels.join(', ')
         : 'unknown Reddit side effect';
-    return `${prefix}, but failed Reddit side effects: ${detail}. Active total: ${activeTotal}.`;
+    return `${prefix}, but failed Reddit side effects: ${detail}. ${total}`;
   }
 
-  return `${prefix}: ${ACTION_LABELS[entry.action]} for ${entry.ruleLabel}. Active total: ${activeTotal}.`;
+  return `${prefix}: ${ACTION_LABELS[entry.action]} for ${entry.ruleLabel}. ${total}`;
 };
 
 const buildEntryLogDetails = (
   entry: LedgerEntry,
-  activeTotal: number
+  activeTotal: number | null
 ): LogDetails => ({
   entryId: entry.entryId,
   subredditName: entry.subredditName,
@@ -339,7 +349,6 @@ export const handleEnforcementSubmit = async (
     return { showToast: 'StrikeLedger form is missing required fields.' };
   }
 
-  const config = await dependencies.configRepository.getConfig();
   const nonce = await dependencies.repository.getFormNonce(formNonce);
   if (!nonce) {
     logWarn('enforcement.submit.nonce_missing', {
@@ -348,9 +357,22 @@ export const handleEnforcementSubmit = async (
     return { showToast: 'StrikeLedger form expired. Reopen the action.' };
   }
 
+  const subredditName = await dependencies.getCurrentSubredditName();
+  if (
+    nonce.subredditName.trim().toLowerCase() !==
+    subredditName.trim().toLowerCase()
+  ) {
+    logWarn('enforcement.submit.subreddit_mismatch', {
+      subredditName,
+      nonceSubredditName: nonce.subredditName,
+      targetId: nonce.targetId,
+      targetKind: nonce.targetKind,
+    });
+    return { showToast: TARGET_MISMATCH_TOAST };
+  }
   const moderatorUsername = await getCurrentModeratorUsername(
     dependencies.reddit,
-    nonce.subredditName
+    subredditName
   );
   if (!moderatorUsername || moderatorUsername !== nonce.moderatorUsername) {
     logWarn('enforcement.submit.moderator_mismatch', {
@@ -379,7 +401,7 @@ export const handleEnforcementSubmit = async (
       moderatorUsername,
       submittedAtMs: nowMs,
       nowMs,
-      config,
+      getConfig: () => dependencies.configRepository.getConfig(),
     });
   switch (existingResult.status) {
     case 'none':
@@ -427,19 +449,6 @@ export const handleEnforcementSubmit = async (
       }
 
       return { showToast: 'StrikeLedger form expired. Reopen the action.' };
-  }
-
-  const rule = findEnabledRule(ruleId, config);
-  if (!rule) {
-    logWarn('enforcement.submit.rule_disabled', {
-      ruleId,
-      action: nonce.action,
-      targetId: nonce.targetId,
-      targetKind: nonce.targetKind,
-      subredditName: nonce.subredditName,
-      moderatorUsername: nonce.moderatorUsername,
-    });
-    return { showToast: 'Selected StrikeLedger rule is no longer enabled.' };
   }
 
   const publicCommentOverride = trimOptional(values.publicCommentOverride);
@@ -525,6 +534,36 @@ export const handleEnforcementSubmit = async (
     return { showToast: 'StrikeLedger cannot warn content without an author.' };
   }
 
+  const config = await dependencies.configRepository.getConfig();
+  const rule = findEnabledRule(ruleId, config);
+  if (!rule) {
+    logWarn('enforcement.submit.rule_disabled', {
+      ruleId,
+      action: nonce.action,
+      targetId: nonce.targetId,
+      targetKind: nonce.targetKind,
+      subredditName: nonce.subredditName,
+      moderatorUsername: nonce.moderatorUsername,
+    });
+    return { showToast: 'Selected StrikeLedger rule is no longer enabled.' };
+  }
+
+  const displayedRule = nonce.ruleOptions?.find(({ value }) => value === ruleId);
+  if (
+    displayedRule?.label !== enforcementRuleOptionLabel(config, rule, nonce.action)
+  ) {
+    logWarn('enforcement.submit.rule_preview_changed', {
+      ruleId,
+      action: nonce.action,
+      targetId: nonce.targetId,
+      subredditName: nonce.subredditName,
+      moderatorUsername,
+    });
+    return {
+      showToast: 'StrikeLedger rule or points changed. Reopen the action to confirm.',
+    };
+  }
+
   const entry = buildLedgerEntry({
     entryId: createEntryId(),
     formNonce,
@@ -548,6 +587,14 @@ export const handleEnforcementSubmit = async (
 
   switch (result.status) {
     case 'created': {
+      if (result.activeTotal === null) {
+        logInfo(
+          'enforcement.submit.created',
+          buildEntryLogDetails(result.entry, result.activeTotal)
+        );
+        return { showToast: formatCreatedToast(result.entry, result.activeTotal) };
+      }
+
       const updatedEntry = await runSideEffects({
         entry: result.entry,
         activeTotal: result.activeTotal,
@@ -563,14 +610,22 @@ export const handleEnforcementSubmit = async (
           );
         },
       });
-      await dependencies.repository.updateLedgerEntrySideEffects(updatedEntry);
+      const savedEntry = await persistFinalSideEffects(updatedEntry, (entry) =>
+        dependencies.repository.updateLedgerEntrySideEffects(entry)
+      );
+      if (!savedEntry) {
+        return {
+          showToast: `Strike recorded. Active total: ${result.activeTotal}. Could not confirm the saved Reddit side-effect status.`,
+        };
+      }
+
       logInfo(
         'enforcement.submit.created',
-        buildEntryLogDetails(updatedEntry, result.activeTotal)
+        buildEntryLogDetails(savedEntry, result.activeTotal)
       );
 
       return {
-        showToast: formatCreatedToast(updatedEntry, result.activeTotal),
+        showToast: formatCreatedToast(savedEntry, result.activeTotal),
       };
     }
     case 'idempotent':
@@ -610,6 +665,12 @@ export const handleEnforcementSubmit = async (
       });
       if (result.reason === 'target_deleted') {
         return { showToast: 'StrikeLedger cannot warn deleted content.' };
+      }
+
+      if (result.reason === 'config_revision_changed') {
+        return {
+          showToast: 'StrikeLedger settings changed. Reopen the action to confirm.',
+        };
       }
 
       if (result.reason === 'transaction_conflict') {

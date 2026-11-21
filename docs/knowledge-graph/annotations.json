@@ -62,7 +62,10 @@
         "src/core/dashboard.ts",
         "src/core/ledgerRepository.ts",
         "src/core/scoring.ts",
+        "src/core/reversal.ts",
         "src/client/dashboard.ts",
+        "src/client/dashboardAdmin.ts",
+        "src/client/dashboardHistory.ts",
         "src/client/dashboardLaunch.ts",
         "src/client/compactEntryRows.ts"
       ],
@@ -164,8 +167,10 @@
         "src/routes/forms.ts",
         "src/routes/enforcementSubmit.ts",
         "src/routes/permissions.ts",
+        "src/routes/requestBody.ts",
         "src/routes/scheduler.ts",
         "src/routes/settingsValidators.ts",
+        "src/routes/subredditContext.ts",
         "src/routes/triggers.ts"
       ],
       "testFiles": [
@@ -252,19 +257,22 @@
       "mvpSections": [
         "Side Effects And Partial Failure",
         "Side-Effect Statuses",
+        "Reversal",
         "Public Comment Template",
         "Private User Notice Template",
         "Native Mod Note Template"
       ],
       "sourceFiles": [
         "src/core/sideEffects.ts",
+        "src/core/reversal.ts",
         "src/core/templates.ts",
         "src/core/logging.ts",
         "src/core/domain.ts"
       ],
       "testFiles": [
         "src/core/sideEffects.test.ts",
-        "src/core/templates.test.ts"
+        "src/core/templates.test.ts",
+        "src/routes/api.test.ts"
       ]
     },
     {
@@ -275,17 +283,24 @@
         "Frontend And Routes",
         "History View",
         "Inline Profile Preview",
-        "Limited User View"
+        "Limited User View",
+        "Native Settings And Admin UI"
       ],
       "sourceFiles": [
         "src/client/dashboard.ts",
+        "src/client/dashboardAdmin.ts",
+        "src/client/dashboardHistory.ts",
+        "src/client/dashboardDom.ts",
+        "src/client/dashboardRequests.ts",
         "src/client/dashboardLaunch.ts",
-        "src/client/compactEntryRows.ts"
+        "src/client/compactEntryRows.ts",
+        "src/client/ruleImport.ts"
       ],
       "testFiles": [
         "src/client/dashboard.test.ts",
         "src/client/dashboardLaunch.test.ts",
         "src/client/compactEntryRows.test.ts",
+        "src/client/ruleImport.test.ts",
         "src/routes/api.test.ts"
       ]
     },
@@ -501,9 +516,11 @@
     {
       "id": "dashboard-render-current-mode-only",
       "title": "Dashboard Render Current Mode Only",
-      "description": "Async inline preview and expanded bootstrap responses must confirm the initiating webview mode is still current before writing DOM.",
+      "description": "Async dashboard responses must check the current webview mode and, for Admin and History, the initiating view before updating the DOM.",
       "sourceFiles": [
         "src/client/dashboard.ts",
+        "src/client/dashboardAdmin.ts",
+        "src/client/dashboardHistory.ts",
         "src/client/dashboardLaunch.ts",
         "src/routes/api.ts"
       ],
@@ -711,7 +728,7 @@
     {
       "id": "settings-audit-readable-by-moderators",
       "title": "Settings Audit Readable By Moderators",
-      "description": "Settings audit history is read-only moderator dashboard context: ordinary moderators may read it, while rule imports, saves, cleanup, recalculation, and reversal remain gated on manage permissions.",
+      "description": "Ordinary moderators may read settings audit history. Rule imports, saves, cleanup, and recalculation require all permissions. Reversal requires posts or all permissions.",
       "reviewTags": [
         "auth",
         "settings-audit"

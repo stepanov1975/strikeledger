@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONFIG } from './config';
+import { configKey } from './configRepository';
 import {
   ACTION_LABELS,
   EMPTY_SIDE_EFFECTS,
@@ -255,6 +256,37 @@ describe('LedgerRepository', () => {
     const entry = buildEntry({ userId: 't2_user' });
     await repo.saveFormNonce(buildNonce());
 
+    const submission = {
+      formNonce: entry.formNonce,
+      targetId: entry.targetId,
+      targetKind: entry.targetKind,
+      subredditName: entry.subredditName,
+      action: entry.action,
+      ruleId: entry.ruleId,
+      moderatorUsername: entry.moderatorUsername,
+      submittedAtMs: nowMs,
+      nowMs,
+      getConfig: vi.fn(async () => DEFAULT_CONFIG),
+    };
+    const comparedKeys = [
+      'form_nonce:nonce-1',
+      getDuplicateClaimKey(submission),
+      getRetryClaimKey(submission),
+      getRetryClaimKey({
+        ...submission,
+        submittedAtMs: nowMs - 10 * 60 * 1000,
+      }),
+    ];
+    const get = store.get.bind(store);
+    const readSingle = vi.spyOn(store, 'get');
+    const readBatch = vi
+      .spyOn(store, 'mGet')
+      .mockImplementation((keys) => Promise.all(keys.map(get)));
+
+    await expect(repo.resolveExistingLedgerSubmission(submission)).resolves.toEqual({
+      status: 'none',
+    });
+    expect(submission.getConfig).not.toHaveBeenCalled();
     const result = await repo.createLedgerEntry({
       entry,
       formNonce: entry.formNonce,
@@ -264,28 +296,19 @@ describe('LedgerRepository', () => {
     });
 
     expect(result).toEqual({ status: 'created', entry, activeTotal: 1 });
+    expect(
+      readBatch.mock.calls.filter(([keys]) => keys.includes('form_nonce:nonce-1'))
+    ).toEqual([[comparedKeys], [comparedKeys]]);
+    expect(readSingle.mock.calls.some(([key]) => comparedKeys.includes(key))).toBe(
+      false
+    );
+    expect(readBatch).toHaveBeenCalledWith([configKey, 'target:t3_target:deleted']);
+    expect(readSingle).not.toHaveBeenCalledWith(configKey);
+    expect(readSingle).not.toHaveBeenCalledWith('target:t3_target:deleted');
     expect(store.transactionWatchKeys).toContainEqual([
-      'form_nonce:nonce-1',
-      getDuplicateClaimKey({
-        targetId: entry.targetId,
-        action: entry.action,
-        ruleId: entry.ruleId,
-      }),
-      getRetryClaimKey({
-        targetId: entry.targetId,
-        action: entry.action,
-        ruleId: entry.ruleId,
-        moderatorUsername: entry.moderatorUsername,
-        submittedAtMs: nowMs,
-      }),
-      getRetryClaimKey({
-        targetId: entry.targetId,
-        action: entry.action,
-        ruleId: entry.ruleId,
-        moderatorUsername: entry.moderatorUsername,
-        submittedAtMs: nowMs - 10 * 60 * 1000,
-      }),
+      ...comparedKeys,
       'ledger_entry:entry-1',
+      configKey,
       'target:t3_target:deleted',
     ]);
     await expect(repo.getLedgerEntry(entry.entryId)).resolves.toEqual(entry);
@@ -554,6 +577,74 @@ describe('LedgerRepository', () => {
       't2_user',
     ]);
     await expect(repo.getUserLedger('id:t2_user')).resolves.toHaveLength(1);
+  });
+
+  it('resumes confirmed purges after full unreadable pages and a deadline', async () => {
+    const { repo, store } = createRepo();
+    const userId = 't2_user';
+    const index = 'user:id:t2_user:ledger';
+    const confirmationKey = 'account_deletion_confirmed:t2_user';
+    const noticeKey = 'account_deletion_notice_offset:t2_user';
+    const unreadable = [
+      ['bad-json', '{invalid'],
+      ['future-schema', JSON.stringify({ schemaVersion: SCHEMA_VERSION + 1 })],
+      ['null-record', 'null'],
+    ] as const;
+    for (const [position, [entryId, raw]] of unreadable.entries()) {
+      await store.set(`ledger_entry:${entryId}`, raw);
+      await store.zAdd(index, { member: entryId, score: nowMs + position });
+    }
+    const foreign = buildEntry({
+      entryId: 'foreign',
+      userId: 't2_other',
+      userKey: 'id:t2_other',
+      createdAtMs: nowMs + 3,
+    });
+    await seedEntry(store, foreign);
+    await store.zAdd(index, { member: foreign.entryId, score: foreign.createdAtMs });
+    const later = buildEntry({ entryId: 'later', createdAtMs: nowMs + 4 });
+    await seedEntry(store, later);
+    await store.zAdd('users:tracked', { member: userId, score: nowMs });
+    await store.set(confirmationKey, '1');
+    await store.set(noticeKey, '5:previous-notice');
+
+    await expect(repo.deleteUserLedgerByUserId(userId, 2)).resolves.toEqual({
+      scanned: 2,
+      deleted: 0,
+      remaining: 1,
+    });
+    await expect(store.get(confirmationKey)).resolves.toBe('purge:2');
+    await expect(repo.confirmTrackedAccountDeletion(userId)).resolves.toBe(true);
+    await expect(store.get(confirmationKey)).resolves.toBe('purge:2');
+
+    let deadlineReached = false;
+    const read = repo.getLedgerEntry.bind(repo);
+    vi.spyOn(repo, 'getLedgerEntry').mockImplementationOnce(async (entryId) => {
+      const entry = await read(entryId);
+      deadlineReached = true;
+      return entry;
+    });
+    await expect(
+      repo.deleteUserLedgerByUserId(userId, 2, () => deadlineReached)
+    ).resolves.toEqual({ scanned: 1, deleted: 0, remaining: 1 });
+    await expect(store.get(confirmationKey)).resolves.toBe('purge:3');
+
+    await expect(repo.deleteUserLedgerByUserId(userId, 2)).resolves.toEqual({
+      scanned: 2,
+      deleted: 1,
+      remaining: 1,
+    });
+    await expect(repo.getLedgerEntry(later.entryId)).resolves.toBeNull();
+    await expect(repo.getLedgerEntry(foreign.entryId)).resolves.toEqual(foreign);
+    await expect(repo.isAccountDeletionConfirmed(userId)).resolves.toBe(true);
+    await expect(store.get(noticeKey)).resolves.toBe('5:previous-notice');
+    await expect(store.zRange(index, 0, -1)).resolves.toEqual([
+      ...unreadable.map(([entryId]) => entryId),
+      foreign.entryId,
+    ]);
+    for (const [entryId, raw] of unreadable) {
+      await expect(store.get(`ledger_entry:${entryId}`)).resolves.toBe(raw);
+    }
   });
 
   it('bounds tracked-user account checks at the Redis read', async () => {
@@ -917,8 +1008,8 @@ describe('LedgerRepository', () => {
     ).resolves.toBe(2);
   });
 
-  it('returns the existing entry when a consumed nonce is replayed', async () => {
-    const { repo } = createRepo();
+  it('returns the existing entry for a consumed nonce after a config edit', async () => {
+    const { repo, store } = createRepo();
     const entry = buildEntry();
     await repo.saveFormNonce(buildNonce());
 
@@ -929,6 +1020,10 @@ describe('LedgerRepository', () => {
       nowMs,
       config: DEFAULT_CONFIG,
     });
+    await store.set(
+      configKey,
+      JSON.stringify({ ...DEFAULT_CONFIG, revision: DEFAULT_CONFIG.revision + 1 })
+    );
 
     await expect(
       repo.createLedgerEntry({
@@ -1050,8 +1145,58 @@ describe('LedgerRepository', () => {
     });
   });
 
-  it('blocks duplicate target/action/rule submissions from another moderator', async () => {
+  it.each([
+    ['', 'idempotent'],
+    ['stale-claim', 'none'],
+  ])('preserves retry precedence with current claim %j', async (currentClaim, status) => {
+    const { repo, store } = createRepo();
+    const previousEntry = buildEntry({
+      entryId: 'previous-entry',
+      createdAtMs: nowMs - 1,
+    });
+    const submission = {
+      ...previousEntry,
+      submittedAtMs: nowMs,
+      nowMs,
+      getConfig: vi.fn(async () => DEFAULT_CONFIG),
+    };
+    await seedEntry(store, previousEntry);
+    await repo.saveFormNonce(buildNonce());
+    await store.set(getRetryClaimKey(submission), currentClaim);
+    await store.set(
+      getRetryClaimKey({ ...submission, submittedAtMs: nowMs - 1 }),
+      previousEntry.entryId
+    );
+
+    await expect(
+      repo.resolveExistingLedgerSubmission(submission)
+    ).resolves.toMatchObject({ status });
+    expect(submission.getConfig).toHaveBeenCalledTimes(
+      status === 'idempotent' ? 1 : 0
+    );
+  });
+
+  it('rechecks duplicates if another moderator commits after preflight', async () => {
     const { repo } = createRepo();
+    const duplicateAttempt = buildEntry({
+      entryId: 'entry-2',
+      formNonce: 'nonce-2',
+      moderatorUsername: 'mod-b',
+    });
+    const duplicateNonce = buildNonce({
+      nonce: 'nonce-2',
+      moderatorUsername: 'mod-b',
+    });
+    await repo.saveFormNonce(duplicateNonce);
+    await expect(
+      repo.resolveExistingLedgerSubmission({
+        ...duplicateAttempt,
+        submittedAtMs: nowMs,
+        nowMs,
+        getConfig: async () => DEFAULT_CONFIG,
+      })
+    ).resolves.toEqual({ status: 'none' });
+
     const firstEntry = buildEntry();
     await repo.saveFormNonce(buildNonce());
     await repo.createLedgerEntry({
@@ -1061,15 +1206,6 @@ describe('LedgerRepository', () => {
       nowMs,
       config: DEFAULT_CONFIG,
     });
-
-    const duplicateAttempt = buildEntry({
-      entryId: 'entry-2',
-      formNonce: 'nonce-2',
-      moderatorUsername: 'mod-b',
-    });
-    await repo.saveFormNonce(
-      buildNonce({ nonce: 'nonce-2', moderatorUsername: 'mod-b' })
-    );
 
     await expect(
       repo.createLedgerEntry({
@@ -1083,6 +1219,12 @@ describe('LedgerRepository', () => {
       status: 'duplicate',
       existingEntry: firstEntry,
     });
+    await expect(repo.getFormNonce(duplicateNonce.nonce)).resolves.toEqual(
+      duplicateNonce
+    );
+    await expect(
+      repo.getLedgerEntry(duplicateAttempt.entryId)
+    ).resolves.toBeNull();
   });
 
   it('reverses entries, updates totals, and clears the duplicate claim', async () => {
@@ -1321,8 +1463,12 @@ describe('LedgerRepository', () => {
       deletedAtMs,
       maxEntries: 1,
     });
-    await expect(repo.getTargetLedgerPage(targetId, 0, 2, 'testsub'))
-      .resolves.toHaveLength(2);
+    await expect(
+      repo.getHistoryPage({ targetId }, 0, 2, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'entry-2' }, { entryId: 'entry-1' }],
+      nextOffset: null,
+    });
 
     await expect(repo.continueTargetDeletedScrub({
       nowMs,
@@ -1330,8 +1476,12 @@ describe('LedgerRepository', () => {
       maxEntriesPerTarget: 1,
     })).resolves.toMatchObject({ updated: 1, remainingTargets: 0 });
     for (const [offset, entryId] of ['entry-2', 'entry-1'].entries()) {
-      await expect(repo.getTargetLedgerPage(targetId, offset, 1, 'testsub'))
-        .resolves.toMatchObject([{ entryId, targetPermalink: '', targetDeletedAtMs: deletedAtMs }]);
+      await expect(
+        repo.getHistoryPage({ targetId }, offset, 1, 'testsub')
+      ).resolves.toMatchObject({
+        entries: [{ entryId, targetPermalink: '', targetDeletedAtMs: deletedAtMs }],
+        nextOffset: offset === 0 ? 1 : null,
+      });
     }
     await repo.cleanupLedger({
       config: DEFAULT_CONFIG,
@@ -1344,7 +1494,65 @@ describe('LedgerRepository', () => {
       .resolves.toEqual([]);
   });
 
-  it('reads only the requested ledger rows across target indexes at a deep offset', async () => {
+  it.each(['before', 'after'])(
+    'keeps first-page target History when a scrub happens %s the live read',
+    async (scrubTiming) => {
+      const { repo, store } = createRepo();
+      const targetId = 't1_deleted';
+      const liveKey = `target:${targetId}:entries`;
+      const deletedAtMs = nowMs + 2;
+      for (const [index, entryId] of ['older', 'recent'].entries()) {
+        await seedEntry(
+          store,
+          buildEntry({
+            entryId,
+            targetId,
+            targetKind: 'comment',
+            createdAtMs: nowMs + index,
+          })
+        );
+      }
+      const scrub = () =>
+        repo.markTargetDeleted({
+          targetId,
+          targetKind: 'comment',
+          subredditName: 'testsub',
+          deletedAtMs,
+        });
+      const read = store.zRangeWithScores.bind(store);
+      let scrubStarted = false;
+      vi.spyOn(store, 'zRangeWithScores').mockImplementation(
+        async (key, start, stop, options) => {
+          if (key !== liveKey || !options?.reverse || scrubStarted) {
+            return read(key, start, stop, options);
+          }
+
+          scrubStarted = true;
+          if (scrubTiming === 'before') {
+            await scrub();
+            return read(key, start, stop, options);
+          }
+          const entries = await read(key, start, stop, options);
+          await scrub();
+          return entries;
+        }
+      );
+
+      const first = await repo.getHistoryPage({ targetId }, 0, 1, 'testsub');
+      expect(first).toMatchObject({
+        entries: [{ entryId: 'recent', targetDeletedAtMs: deletedAtMs }],
+        nextOffset: 1,
+      });
+      await expect(
+        repo.getHistoryPage({ targetId }, first.nextOffset!, 1, 'testsub')
+      ).resolves.toMatchObject({
+        entries: [{ entryId: 'older', targetDeletedAtMs: deletedAtMs }],
+        nextOffset: null,
+      });
+    }
+  );
+
+  it('reads only the requested rows and lookahead at a deep target History offset', async () => {
     const { repo, store } = createRepo();
     const targetId = 't1_deleted';
     for (let index = 0; index < 60; index += 1) {
@@ -1363,19 +1571,58 @@ describe('LedgerRepository', () => {
         });
       }
     }
-    const read = vi.spyOn(repo, 'getLedgerEntry');
+    const read = vi.spyOn(store, 'mGet');
     await expect(
-      repo.getTargetLedgerPage(targetId, 50, 3, 'testsub')
-    ).resolves.toMatchObject([
-      { entryId: 'entry-9' },
-      { entryId: 'entry-8' },
-      { entryId: 'entry-7' },
+      repo.getHistoryPage({ targetId }, 50, 3, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [
+        { entryId: 'entry-9' },
+        { entryId: 'entry-8' },
+        { entryId: 'entry-7' },
+      ],
+      nextOffset: 53,
+    });
+    expect(read).toHaveBeenCalledExactlyOnceWith([
+      'ledger_entry:entry-9',
+      'ledger_entry:entry-8',
+      'ledger_entry:entry-7',
+      'ledger_entry:entry-6',
     ]);
-    expect(read).toHaveBeenCalledTimes(3);
     await expect(
-      repo.getTargetLedgerPage(targetId, 60, 3, 'testsub')
-    ).resolves.toEqual([]);
-    expect(read).toHaveBeenCalledTimes(3);
+      repo.getHistoryPage({ targetId }, 60, 3, 'testsub')
+    ).resolves.toEqual({ entries: [], nextOffset: null });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a duplicate target index row across raw History batches', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't1_deleted';
+    await seedEntry(store, buildEntry({ entryId: 'older', targetId }));
+    const recent = buildEntry({
+      entryId: 'recent',
+      targetId,
+      createdAtMs: nowMs + 1,
+    });
+    await seedEntry(store, recent);
+    for (const [member, score] of [
+      [recent.entryId, recent.createdAtMs],
+      ['missing', nowMs + 2],
+    ] as const) {
+      await store.zAdd(`target:${targetId}:scrubbed_entries`, { member, score });
+    }
+
+    await expect(
+      repo.getHistoryPage({ targetId }, 0, 1, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'recent' }],
+      nextOffset: 3,
+    });
+    await expect(
+      repo.getHistoryPage({ targetId }, 3, 1, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'older' }],
+      nextOffset: null,
+    });
   });
 
   it('scrubs legacy post entries while preserving target History', async () => {
@@ -1390,10 +1637,14 @@ describe('LedgerRepository', () => {
       targetKind: 'post',
       deletedAtMs: nowMs,
     })).resolves.toEqual({ scanned: 1, updated: 1, remaining: 0 });
-    await expect(repo.getTargetLedgerPage(targetId, 0, 25, 'testsub'))
-      .resolves.toMatchObject([
+    await expect(
+      repo.getHistoryPage({ targetId }, 0, 25, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [
         { entryId: entry.entryId, targetPermalink: '', targetDeletedAtMs: nowMs },
-      ]);
+      ],
+      nextOffset: null,
+    });
   });
 
   it('recovers a deleted target after the first scrub write fails', async () => {
@@ -1425,6 +1676,108 @@ describe('LedgerRepository', () => {
     });
   });
 
+  it('continues past unreadable target rows and retries them after wrapping', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't3_post';
+    const postIndex = 'post:t3_post:entries';
+    const targetIndex = 'target:t3_post:entries';
+    const recordKey = 'target_delete_scrub:post:t3_post';
+    const unreadable = [
+      ['bad-json', '{invalid'],
+      ['future-schema', JSON.stringify({ schemaVersion: SCHEMA_VERSION + 1 })],
+    ] as const;
+    const repaired: LedgerEntry[] = [];
+    for (const [index, [entryId, raw]] of unreadable.entries()) {
+      const entry = buildEntry({
+        entryId,
+        targetId,
+        targetPostId: targetId,
+        createdAtMs: nowMs + index,
+      });
+      repaired.push(entry);
+      await seedEntry(store, entry);
+      await store.set(`ledger_entry:${entryId}`, raw);
+    }
+    const sibling = buildEntry({
+      entryId: 'sibling',
+      targetId: 't1_sibling',
+      targetKind: 'comment',
+      targetPostId: targetId,
+      createdAtMs: nowMs + 2,
+    });
+    const legacy = buildEntry({
+      entryId: 'legacy',
+      targetId,
+      createdAtMs: nowMs + 3,
+    });
+    await seedEntry(store, sibling);
+    await seedEntry(store, legacy);
+    await store.zRem(postIndex, [legacy.entryId]);
+    const deletedAtMs = nowMs + 4;
+    const resume = () =>
+      repo.continueTargetDeletedScrub({
+        nowMs,
+        maxTargets: 1,
+        maxEntriesPerTarget: 2,
+      });
+
+    await expect(
+      repo.markTargetDeleted({
+        targetId,
+        targetKind: 'post',
+        subredditName: 'testsub',
+        deletedAtMs,
+        maxEntries: 2,
+      })
+    ).resolves.toEqual({ scanned: 2, updated: 0, remaining: 1 });
+    expect(JSON.parse((await store.get(recordKey)) ?? '{}')).toMatchObject({
+      cursor: 2,
+    });
+    await expect(repo.getLedgerEntry(sibling.entryId)).resolves.toEqual(sibling);
+
+    await expect(resume()).resolves.toEqual({
+      targets: 1,
+      scanned: 2,
+      updated: 1,
+      remainingTargets: 1,
+    });
+    await expect(repo.getLedgerEntry(sibling.entryId)).resolves.toMatchObject({
+      targetPermalink: '',
+      targetDeletedAtMs: deletedAtMs,
+    });
+    await expect(resume()).resolves.toMatchObject({
+      updated: 1,
+      remainingTargets: 1,
+    });
+    await expect(repo.getLedgerEntry(legacy.entryId)).resolves.toMatchObject({
+      targetPermalink: '',
+      targetDeletedAtMs: deletedAtMs,
+    });
+    for (const index of [postIndex, targetIndex]) {
+      await expect(store.zRange(index, 0, -1)).resolves.toEqual(
+        unreadable.map(([entryId]) => entryId)
+      );
+    }
+    for (const [entryId, raw] of unreadable) {
+      await expect(store.get(`ledger_entry:${entryId}`)).resolves.toBe(raw);
+    }
+    await expect(resume()).resolves.toMatchObject({
+      updated: 0,
+      remainingTargets: 1,
+    });
+    expect(JSON.parse((await store.get(recordKey)) ?? '{}')).toMatchObject({
+      cursor: 0,
+    });
+    for (const entry of repaired) {
+      await store.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
+    }
+    await expect(resume()).resolves.toMatchObject({
+      updated: 2,
+      remainingTargets: 0,
+    });
+    await expect(store.get(recordKey)).resolves.toBeNull();
+  });
+
   it('restores the target History index for comments scrubbed by older versions', async () => {
     const { repo, store } = createRepo();
     const entry = buildEntry({
@@ -1436,16 +1789,33 @@ describe('LedgerRepository', () => {
     await seedEntry(store, entry);
     await store.zRem('target:t1_deleted:entries', [entry.entryId]);
 
-    await repo.cleanupLedger({
+    const cleanup = {
       config: DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
       subredditName: 'testsub',
-    });
+    };
+    await repo.cleanupLedger(cleanup);
 
-    await expect(repo.getTargetLedgerPage(entry.targetId, 0, 25, 'testsub'))
-      .resolves.toEqual([entry]);
+    await expect(
+      repo.getHistoryPage({ targetId: entry.targetId }, 0, 25, 'testsub')
+    ).resolves.toEqual({ entries: [entry], nextOffset: null });
+
+    await seedEntry(
+      store,
+      buildEntry({
+        ...entry,
+        entryId: 'parent-scrubbed',
+        targetId: 't1_parent_scrubbed',
+      })
+    );
+    const transact = vi.spyOn(store, 'runTransaction');
+    await expect(repo.cleanupLedger(cleanup)).resolves.toEqual({
+      scanned: 2,
+      deleted: 0,
+    });
+    expect(transact).not.toHaveBeenCalled();
   });
 
   it('continues deleted-target scrub from the saved cursor', async () => {
@@ -1730,9 +2100,17 @@ describe('LedgerRepository', () => {
     ]);
   });
 
-  it('keeps the lookahead rank when user History skips a foreign row', async () => {
+  it('keeps the lookahead rank when user History skips foreign and missing rows', async () => {
     const { repo, store } = createRepo();
-    for (const [score, name] of ['old', 'foreign', 'recent'].entries()) {
+    const names = ['old', 'foreign', 'missing', 'recent'];
+    for (const [score, name] of names.entries()) {
+      if (name === 'missing') {
+        await store.zAdd('user:id:t2_user:ledger', {
+          member: name,
+          score: nowMs + score,
+        });
+        continue;
+      }
       await seedEntry(
         store,
         buildEntry({
@@ -1743,13 +2121,13 @@ describe('LedgerRepository', () => {
       );
     }
     await expect(
-      repo.getUserHistoryPage('id:t2_user', 0, 1, 'testsub')
+      repo.getHistoryPage({ userKey: 'id:t2_user' }, 0, 1, 'testsub')
     ).resolves.toMatchObject({
       entries: [{ entryId: 'recent' }],
-      nextOffset: 2,
+      nextOffset: 3,
     });
     await expect(
-      repo.getUserHistoryPage('id:t2_user', 2, 1, 'testsub')
+      repo.getHistoryPage({ userKey: 'id:t2_user' }, 3, 1, 'testsub')
     ).resolves.toMatchObject({
       entries: [{ entryId: 'old' }],
       nextOffset: null,
@@ -1929,8 +2307,9 @@ describe('LedgerRepository', () => {
     expect(stored?.reversalModNoteId).toBe('mod-note-1');
   });
 
-  it('cleans up old inactive ledger entries from all indexes', async () => {
-    const { repo, store } = createRepo();
+  it('cleans up old inactive ledger entries without reading secondary indexes', async () => {
+    const store = new RecordingRedisStore();
+    const repo = new LedgerRepository(store);
     const old = nowMs - 400 * MS_PER_DAY;
     const recent = nowMs - 10 * MS_PER_DAY;
     const oldInactive = buildEntry({
@@ -1959,6 +2338,11 @@ describe('LedgerRepository', () => {
     });
 
     expect(result.deleted).toBe(2);
+    expect(store.zRangeCalls).toEqual([
+      { key: 'ledger:testsub:entries', start: 0, stop: 9 },
+      { key: 'user:id:t2_user:ledger', start: 0, stop: 1 },
+      { key: 'user:id:t2_user:ledger', start: 0, stop: 1 },
+    ]);
     expect(await repo.getLedgerEntry('old-inactive')).toBeNull();
     expect(await repo.getLedgerEntry('old-reversed')).toBeNull();
     expect(await repo.getLedgerEntry('recent-active')).not.toBeNull();
@@ -1967,6 +2351,9 @@ describe('LedgerRepository', () => {
     ).resolves.toEqual(['recent-active']);
     await expect(
       store.zRange('target:t3_target:entries', 0, -1)
+    ).resolves.toEqual(['recent-active']);
+    await expect(
+      store.zRange('post:t3_target:entries', 0, -1)
     ).resolves.toEqual(['recent-active']);
     await expect(
       store.zRange('ledger:testsub:entries', 0, -1)
@@ -2039,6 +2426,10 @@ describe('LedgerRepository', () => {
       createdAtMs: old,
     });
     await seedEntry(store, oldInactive);
+    await store.zAdd('target:t3_target:scrubbed_entries', {
+      member: oldInactive.entryId,
+      score: oldInactive.createdAtMs,
+    });
     await store.set('user:id:t2_user:ledger_version', '7');
     await store.set('user:id:t2_user:active_total', '1');
 
@@ -2059,6 +2450,15 @@ describe('LedgerRepository', () => {
     ).resolves.toEqual([]);
     await expect(
       store.zRange('target:t3_target:entries', 0, -1)
+    ).resolves.toEqual([]);
+    await expect(
+      store.zRange('target:t3_target:scrubbed_entries', 0, -1)
+    ).resolves.toEqual([]);
+    await expect(
+      store.zRange('post:t3_target:entries', 0, -1)
+    ).resolves.toEqual([]);
+    await expect(
+      store.zRange('ledger:testsub:entries', 0, -1)
     ).resolves.toEqual([]);
   });
 
@@ -2125,6 +2525,102 @@ describe('LedgerRepository', () => {
     expect(await repo.getLedgerEntry('old-inactive')).toBeNull();
   });
 
+  it('hydrates a retained cleanup page with bounded Redis batch reads', async () => {
+    const { repo, store } = createRepo();
+    for (let index = 0; index < 101; index += 1) {
+      await seedEntry(
+        store,
+        buildEntry({
+          entryId: `retained-${index}`,
+          createdAtMs: nowMs - 101 + index,
+        })
+      );
+    }
+
+    // The fake MGET delegates to GET. Count the commands at the store interface.
+    const get = store.get.bind(store);
+    const singleReads = vi.spyOn(store, 'get');
+    const batchReads = vi
+      .spyOn(store, 'mGet')
+      .mockImplementation((keys) => Promise.all(keys.map(get)));
+
+    await expect(
+      repo.cleanupLedger({
+        config: DEFAULT_CONFIG,
+        maxEntries: 101,
+        nowMs,
+        retentionDays: 365,
+        subredditName: 'testsub',
+      })
+    ).resolves.toEqual({ scanned: 101, deleted: 0 });
+
+    expect(batchReads.mock.calls.map(([keys]) => keys.length)).toEqual([100, 1]);
+    expect(singleReads.mock.calls).toEqual([['ledger:testsub:cleanup_cursor']]);
+  });
+
+  it('advances past unreadable rows while retaining their stored blobs', async () => {
+    const { repo, store } = createRepo();
+    const old = nowMs - 400 * MS_PER_DAY;
+    const unreadable = [
+      ['bad-json', '{bad'],
+      ['new-schema', JSON.stringify({ schemaVersion: SCHEMA_VERSION + 1 })],
+      ['null-record', 'null'],
+      ['empty-record', ''],
+    ] as const;
+    for (const [index, [entryId, raw]] of unreadable.entries()) {
+      await store.set(`ledger_entry:${entryId}`, raw);
+      await store.zAdd('ledger:testsub:entries', {
+        member: entryId,
+        score: old + index + 1,
+      });
+    }
+    await store.zAdd('ledger:testsub:entries', {
+      member: 'missing-entry',
+      score: old + 5,
+    });
+    for (const [entryId, createdAtMs] of [
+      ['before', old],
+      ['after', old + 6],
+      ['next-page', old + 7],
+    ] as const) {
+      await seedEntry(store, buildEntry({ entryId, createdAtMs }));
+    }
+    // The Devvit SDK maps blank MGET values to null. A single GET can distinguish them.
+    const mGet = store.mGet.bind(store);
+    const batchReads = vi
+      .spyOn(store, 'mGet')
+      .mockImplementation(async (keys) =>
+        (await mGet(keys)).map((value) => value || null)
+      );
+    const cleanup = {
+      config: DEFAULT_CONFIG,
+      maxEntries: 7,
+      nowMs,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    };
+
+    await expect(repo.cleanupLedger(cleanup)).resolves.toEqual({
+      scanned: 7,
+      deleted: 2,
+    });
+    expect(batchReads.mock.calls.map(([keys]) => keys.length)).toEqual([7]);
+    await expect(store.get('ledger:testsub:cleanup_cursor')).resolves.toBe('4');
+    await expect(store.zRange('ledger:testsub:entries', 0, -1)).resolves.toEqual([
+      ...unreadable.map(([entryId]) => entryId),
+      'next-page',
+    ]);
+    for (const [entryId, raw] of unreadable) {
+      await expect(store.get(`ledger_entry:${entryId}`)).resolves.toBe(raw);
+    }
+    await expect(repo.getLedgerEntry('before')).resolves.toBeNull();
+    await expect(repo.getLedgerEntry('after')).resolves.toBeNull();
+    await expect(repo.cleanupLedger(cleanup)).resolves.toEqual({
+      scanned: 1,
+      deleted: 1,
+    });
+  });
+
   it('stops ledger cleanup when the runtime budget is exhausted', async () => {
     const { repo, store } = createRepo();
     const old = nowMs - 400 * MS_PER_DAY;
@@ -2185,20 +2681,25 @@ describe('LedgerRepository', () => {
     const clock = [0, 0, 1_001, 1_001];
     const getNowMs = () => clock.shift() ?? 1_001;
 
-    const result = await repo.cleanupLedger({
+    const cleanup = {
       config: DEFAULT_CONFIG,
-      getNowMs,
       maxEntries: 10,
       maxRuntimeMs: 1_000,
       nowMs,
       retentionDays: 365,
       subredditName: 'testsub',
-    });
+    };
+    const result = await repo.cleanupLedger({ ...cleanup, getNowMs });
 
     expect(result).toEqual({ scanned: 1, deleted: 0, stoppedEarly: true });
     await expect(store.get('ledger:testsub:cleanup_cursor')).resolves.toBe('1');
     expect(await repo.getLedgerEntry('old-active')).not.toBeNull();
     expect(await repo.getLedgerEntry('old-inactive')).not.toBeNull();
+
+    await expect(
+      repo.cleanupLedger({ ...cleanup, getNowMs: () => 0 })
+    ).resolves.toEqual({ scanned: 1, deleted: 1 });
+    await expect(repo.getLedgerEntry('old-inactive')).resolves.toBeNull();
   });
 
   it('keeps the cleanup cursor on the same rank after deleting scanned entries', async () => {
@@ -2323,6 +2824,160 @@ describe('LedgerRepository', () => {
       )
     ).resolves.toBe(3);
     expect(store.zRangeCalls.some((call) => call.stop === -1)).toBe(false);
+  });
+
+  it('continues recalculating past a full index page with a missing entry', async () => {
+    const { repo, store } = createRepo();
+    const readBatches = vi.spyOn(store, 'mGet');
+    for (let index = 0; index < 101; index += 1) {
+      await seedEntry(
+        store,
+        buildEntry({
+          entryId: `entry-${index}`,
+          createdAtMs: nowMs - index,
+          originalPoints: 1,
+        })
+      );
+    }
+    await store.zAdd('user:id:t2_user:ledger', {
+      member: 'missing-entry',
+      score: nowMs + 1,
+    });
+
+    await expect(
+      repo.recalculateActiveTotalForKeys(
+        ['id:t2_user'],
+        'id:t2_user',
+        DEFAULT_CONFIG,
+        nowMs,
+        'testsub'
+      )
+    ).resolves.toBe(101);
+    await expect(
+      repo.getCachedActiveTotal('id:t2_user', DEFAULT_CONFIG, nowMs)
+    ).resolves.toBe(101);
+    expect(readBatches.mock.calls.map(([keys]) => keys.length)).toEqual([100, 2]);
+  });
+
+  it('keeps History ranks after the active-total scan reaches the decay cutoff', async () => {
+    const { repo, store } = createRepo();
+    const readBatches = vi.spyOn(store, 'mGet');
+    const expiredAtMs = nowMs - 60 * MS_PER_DAY;
+    const config = { ...DEFAULT_CONFIG, decayAmount: 100 };
+    await seedEntry(
+      store,
+      buildEntry({ entryId: 'recent', originalPoints: 3 })
+    );
+    for (let index = 0; index < 100; index += 1) {
+      await seedEntry(
+        store,
+        buildEntry({
+          entryId: `foreign-${index}`,
+          subredditName: 'othersub',
+          createdAtMs: expiredAtMs - index,
+        })
+      );
+    }
+    await store.zAdd('user:id:t2_user:ledger', {
+      member: 'missing-entry',
+      score: expiredAtMs - 100,
+    });
+    await seedEntry(
+      store,
+      buildEntry({
+        entryId: 'reversed',
+        status: 'reversed',
+        createdAtMs: expiredAtMs - 101,
+      })
+    );
+    await seedEntry(
+      store,
+      buildEntry({ entryId: 'expired', createdAtMs: expiredAtMs - 102 })
+    );
+
+    await expect(
+      repo.getUserLedgerView('id:t2_user', 'testsub', config, nowMs, {
+        pageSize: 2,
+        includeNextOffset: true,
+      })
+    ).resolves.toMatchObject({
+      activeTotal: 3,
+      entries: [{ entryId: 'recent' }, { entryId: 'reversed' }],
+      nextOffset: 103,
+    });
+    expect(readBatches.mock.calls.map(([keys]) => keys.length)).toEqual([
+      100, 3, 1,
+    ]);
+    await expect(
+      repo.getHistoryPage({ userKey: 'id:t2_user' }, 103, 2, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'expired' }],
+      nextOffset: null,
+    });
+  });
+
+  it('does not look for another compact row after scoring and the view are complete', async () => {
+    const { repo, store } = createRepo();
+    const readBatches = vi.spyOn(store, 'mGet');
+    const expiredAtMs = nowMs - 60 * MS_PER_DAY;
+    for (let index = 0; index <= 100; index += 1) {
+      await seedEntry(
+        store,
+        buildEntry({
+          entryId: `entry-${index}`,
+          createdAtMs: expiredAtMs - index,
+          subredditName: index === 0 || index === 100 ? 'testsub' : 'othersub',
+        })
+      );
+    }
+
+    await expect(
+      repo.getUserLedgerView(
+        'id:t2_user',
+        'testsub',
+        { ...DEFAULT_CONFIG, decayAmount: 100 },
+        nowMs,
+        { pageSize: 1, includeNextOffset: false }
+      )
+    ).resolves.toMatchObject({
+      activeTotal: 0,
+      entries: [{ entryId: 'entry-0' }],
+      nextOffset: null,
+    });
+    expect(readBatches.mock.calls.map(([keys]) => keys.length)).toEqual([100]);
+  });
+
+  it('keeps the calculated total when writing its cache fails', async () => {
+    const { repo, store } = createRepo();
+    const entry = buildEntry({ originalPoints: 3 });
+    await repo.saveFormNonce(buildNonce());
+    const readBatches = vi.spyOn(store, 'mGet');
+    const set = store.set.bind(store);
+    vi.spyOn(store, 'set').mockImplementation(async (key, value, options) => {
+      if (key === 'user:id:t2_user:active_total') {
+        throw new Error('cache unavailable');
+      }
+      return set(key, value, options);
+    });
+
+    await expect(
+      repo.createLedgerEntry({
+        entry,
+        formNonce: entry.formNonce,
+        nowMs,
+        submittedAtMs: nowMs,
+        config: DEFAULT_CONFIG,
+      })
+    ).resolves.toMatchObject({ status: 'created', activeTotal: 3 });
+    expect(
+      readBatches.mock.calls.filter(([keys]) =>
+        keys[0]?.startsWith('ledger_entry:')
+      )
+    ).toHaveLength(1);
+    await expect(repo.getLedgerEntry(entry.entryId)).resolves.not.toBeNull();
+    await expect(
+      repo.getCachedActiveTotal(entry.userKey, DEFAULT_CONFIG, nowMs)
+    ).resolves.toBeNull();
   });
 
   it('does not reuse the ledger version after cleanup and a new warning', async () => {

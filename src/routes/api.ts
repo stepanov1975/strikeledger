@@ -18,9 +18,11 @@ import {
   LedgerRepository,
 } from '../core/ledgerRepository';
 import { logInfo, logWarn, type LogDetails } from '../core/logging';
+import { runReversal } from '../core/reversal';
 import { calculateActivePoints } from '../core/scoring';
-import { executeReversalSideEffects } from '../core/sideEffects';
 import { getModeratorAccess, type ModeratorAccess } from './permissions';
+import { readJsonObject } from './requestBody';
+import { getCurrentSubredditName } from './subredditContext';
 
 export const api = new Hono();
 
@@ -67,19 +69,19 @@ type RedditRuleImport = {
 };
 
 const getApiAccess = async (route: string): Promise<ApiAccess | null> => {
-  const subreddit = await reddit.getCurrentSubreddit();
-  const access = await getModeratorAccess(subreddit.name);
+  const subredditName = await getCurrentSubredditName();
+  const access = await getModeratorAccess(subredditName);
 
   if (!access?.canRead) {
     logWarn('api.access.denied', {
       route,
-      subredditName: subreddit.name,
+      subredditName,
       moderatorUsername: access?.username,
     });
     return null;
   }
 
-  return { subredditName: subreddit.name, access };
+  return { subredditName, access };
 };
 
 const parseHistoryOffset = (value: string | undefined): number | null => {
@@ -97,12 +99,6 @@ const parseHistoryOffset = (value: string | undefined): number | null => {
 
 const trimString = (value: unknown): string | null =>
   typeof value === 'string' ? value.trim() : null;
-
-const isEntryForSubredditName = (
-  entry: LedgerEntry,
-  subredditName: string
-): boolean =>
-  entry.subredditName.toLowerCase() === subredditName.trim().toLowerCase();
 
 const parseUserIdInput = (rawUserKey: string | null): string | null => {
   if (rawUserKey?.startsWith('id:')) {
@@ -190,36 +186,6 @@ const getContextUserKeys = (context: UserViewContext): string[] => {
   }
 
   return [context.userKey];
-};
-
-const uniqueStrings = (values: string[]): string[] =>
-  Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)));
-
-const getEntryUserKeys = (entry: LedgerEntry): string[] => {
-  return uniqueStrings([entry.userKey]);
-};
-
-const getReversalUserScope = (
-  entry: LedgerEntry,
-  context: UserViewContext | null
-): { userKeys: string[]; cacheUserKey: string } => {
-  const entryKeys = getEntryUserKeys(entry);
-  if (!context?.userKey) {
-    return { userKeys: entryKeys, cacheUserKey: entry.userKey };
-  }
-
-  const contextKeys = getContextUserKeys(context);
-  const contextMatchesEntry = entryKeys.some((key) =>
-    contextKeys.includes(key)
-  );
-  if (!contextMatchesEntry) {
-    return { userKeys: entryKeys, cacheUserKey: entry.userKey };
-  }
-
-  return {
-    userKeys: uniqueStrings([...entryKeys, ...contextKeys]),
-    cacheUserKey: context.userKey,
-  };
 };
 
 const getAuthorizedViewContext = async (
@@ -379,16 +345,16 @@ const buildProfileSummary = (
 };
 
 api.get('/bootstrap', async (c) => {
-  const subreddit = await reddit.getCurrentSubreddit();
-  const access = await getModeratorAccess(subreddit.name);
+  const subredditName = await getCurrentSubredditName();
+  const access = await getModeratorAccess(subredditName);
   if (!access?.canRead) {
     logInfo('api.bootstrap.limited', {
-      subredditName: subreddit.name,
+      subredditName,
       username: access?.username,
     });
     return c.json({
       view: 'limited',
-      subredditName: subreddit.name,
+      subredditName,
       currentUsername: access?.username ?? null,
       hasPendingBootstrap: false,
     });
@@ -396,20 +362,20 @@ api.get('/bootstrap', async (c) => {
 
   const { dashboardRepository } = getRepositories();
   const bootstrap = await dashboardRepository.consumeDashboardBootstrap(
-    subreddit.name,
+    subredditName,
     access.username
   );
   const view = bootstrap?.view ?? 'settings';
   logInfo('api.bootstrap.ok', {
     view,
-    subredditName: subreddit.name,
+    subredditName,
     moderatorUsername: access.username,
     hasContextToken: bootstrap?.contextToken !== undefined,
   });
 
   return c.json({
     view,
-    subredditName: subreddit.name,
+    subredditName,
     currentUsername: access.username,
     moderatorUsername: access.username,
     hasPendingBootstrap: bootstrap !== null,
@@ -420,11 +386,11 @@ api.get('/bootstrap', async (c) => {
 });
 
 api.get('/inline-profile-preview', async (c) => {
-  const subreddit = await reddit.getCurrentSubreddit();
-  const access = await getModeratorAccess(subreddit.name);
+  const subredditName = await getCurrentSubredditName();
+  const access = await getModeratorAccess(subredditName);
   const unavailable = {
     status: 'unavailable',
-    subredditName: subreddit.name,
+    subredditName,
     currentUsername: access?.username ?? null,
     ...(access?.canRead ? { moderatorUsername: access.username } : {}),
   };
@@ -436,14 +402,14 @@ api.get('/inline-profile-preview', async (c) => {
   const { configRepository, dashboardRepository, ledgerRepository } =
     getRepositories();
   const bootstrap = await dashboardRepository.getDashboardBootstrap(
-    subreddit.name,
+    subredditName,
     access.username
   );
   if (bootstrap?.view === 'history' && bootstrap.contextToken) {
     return c.json({
       status: 'history',
       contextToken: bootstrap.contextToken,
-      subredditName: subreddit.name,
+      subredditName,
       currentUsername: access.username,
       moderatorUsername: access.username,
     });
@@ -455,7 +421,7 @@ api.get('/inline-profile-preview', async (c) => {
 
   const context = await getAuthorizedViewContext(
     bootstrap.contextToken,
-    subreddit.name,
+    subredditName,
     dashboardRepository
   );
   if (!context?.userKey) {
@@ -474,18 +440,12 @@ api.get('/inline-profile-preview', async (c) => {
     return c.json(unavailable);
   }
 
-  const userKeys = getContextUserKeys(profileContext);
-  const rawPreviewEntries = await ledgerRepository.getUserLedgerPageForKeys(
-    userKeys,
-    0,
-    INLINE_PROFILE_SUMMARY_ENTRY_LIMIT + 1
-  );
-  const profileEntries = rawPreviewEntries.filter((entry) =>
-    isEntryForSubredditName(entry, subreddit.name)
-  );
-  const hasMoreEntries =
-    rawPreviewEntries.length > INLINE_PROFILE_SUMMARY_ENTRY_LIMIT;
-  const entries = profileEntries.slice(0, INLINE_PROFILE_SUMMARY_ENTRY_LIMIT);
+  const { entries, hasMoreEntries } =
+    await ledgerRepository.getUserLedgerPreview(
+      profileContext.userKey,
+      subredditName,
+      INLINE_PROFILE_SUMMARY_ENTRY_LIMIT
+    );
   const summary = buildProfileSummary(
     entries,
     activeTotal,
@@ -495,7 +455,7 @@ api.get('/inline-profile-preview', async (c) => {
     INLINE_PROFILE_SUMMARY_ENTRY_LIMIT
   );
   logInfo('api.inline_profile_preview.ok', {
-    subredditName: subreddit.name,
+    subredditName,
     moderatorUsername: access.username,
     userKey: profileContext.userKey,
     targetId: profileContext.targetId,
@@ -512,48 +472,39 @@ api.get('/inline-profile-preview', async (c) => {
 });
 
 api.get('/self-summary', async (c) => {
-  const subreddit = await reddit.getCurrentSubreddit();
+  const subredditName = await getCurrentSubredditName();
   const user = await reddit.getCurrentUser();
   if (!user) {
     return c.json({ error: 'login_required' }, 401);
   }
 
-  const primaryUserKey = getUserKey({
+  const userKey = getUserKey({
     userId: user.id,
   });
-  const userKeys = uniqueStrings([
-    ...(primaryUserKey ? [primaryUserKey] : []),
-  ]);
-  if (!primaryUserKey || userKeys.length === 0) {
+  if (!userKey) {
     return c.json({ error: 'unsupported_user' }, 400);
   }
 
   const { configRepository, ledgerRepository } = getRepositories();
   const config = await configRepository.getConfig();
   const nowMs = Date.now();
-  const activeTotal = await ledgerRepository.recalculateActiveTotalForKeys(
-    userKeys,
-    primaryUserKey,
+  const { activeTotal, entries } = await ledgerRepository.getUserLedgerView(
+    userKey,
+    subredditName,
     config,
     nowMs,
-    subreddit.name
-  );
-  const entries = await ledgerRepository.getUserLedgerPageForKeys(
-    userKeys,
-    0,
-    SELF_HISTORY_LIMIT,
-    subreddit.name
+    { pageSize: SELF_HISTORY_LIMIT, includeNextOffset: false }
   );
 
   logInfo('api.self_summary.ok', {
-    subredditName: subreddit.name,
+    subredditName,
     username: user.username,
     entryCount: entries.length,
     activeTotal,
   });
 
   return c.json({
-    subredditName: subreddit.name,
+    subredditName,
     username: user.username,
     activeTotal,
     entries: entries.map((entry) =>
@@ -570,7 +521,6 @@ api.get('/history', async (c) => {
 
   const { configRepository, dashboardRepository, ledgerRepository } =
     getRepositories();
-  const config = await configRepository.getConfig();
   const contextResult = await getAuthorizedUserViewContext(
     c.req.query('contextToken'),
     apiAccess.subredditName,
@@ -600,7 +550,6 @@ api.get('/history', async (c) => {
     return c.json({ error: 'invalid_context' }, 404);
   }
 
-  const nowMs = Date.now();
   const offset = parseHistoryOffset(c.req.query('offset'));
   if (offset === null) {
     logWarn('api.history.invalid_offset', {
@@ -611,33 +560,52 @@ api.get('/history', async (c) => {
     return c.json({ error: 'invalid_offset' }, 400);
   }
 
-  const page = context.userKey
-    ? await ledgerRepository.getUserHistoryPage(
-        context.userKey,
-        offset,
-        HISTORY_PAGE_SIZE,
-        apiAccess.subredditName
-      )
-    : null;
-  const entries =
-    page?.entries ??
-    (context.targetId
-      ? await ledgerRepository.getTargetLedgerPage(
-          context.targetId,
+  const config = await configRepository.getConfig();
+  const nowMs = Date.now();
+  const scope = context.userKey
+    ? { userKey: context.userKey }
+    : context.targetId
+      ? { targetId: context.targetId }
+      : null;
+  let page: { entries: LedgerEntry[]; nextOffset: number | null };
+  let activeTotal = 0;
+  if (context.userKey && offset === 0) {
+    const view = await ledgerRepository.getUserLedgerView(
+      context.userKey,
+      apiAccess.subredditName,
+      config,
+      nowMs,
+      { pageSize: HISTORY_PAGE_SIZE, includeNextOffset: true }
+    );
+    page = view;
+    activeTotal = view.activeTotal;
+  } else {
+    page = scope
+      ? await ledgerRepository.getHistoryPage(
+          scope,
           offset,
-          HISTORY_PAGE_SIZE + 1,
+          HISTORY_PAGE_SIZE,
           apiAccess.subredditName
         )
-      : []);
-  let activeTotal = 0;
-  if (context.userKey) {
-    const cached = offset > 0
-      ? await ledgerRepository.getCachedActiveTotal(context.userKey, config, nowMs)
-      : null;
-    activeTotal = cached ?? await ledgerRepository.recalculateActiveTotalForKeys(
-      [context.userKey], context.userKey, config, nowMs, apiAccess.subredditName
-    );
+      : { entries: [], nextOffset: null };
+    if (context.userKey) {
+      const cached = await ledgerRepository.getCachedActiveTotal(
+        context.userKey,
+        config,
+        nowMs
+      );
+      activeTotal =
+        cached ??
+        (await ledgerRepository.recalculateActiveTotalForKeys(
+          [context.userKey],
+          context.userKey,
+          config,
+          nowMs,
+          apiAccess.subredditName
+        ));
+    }
   }
+  const { entries, nextOffset } = page;
   logInfo('api.history.ok', {
     subredditName: apiAccess.subredditName,
     moderatorUsername: apiAccess.access.username,
@@ -649,21 +617,14 @@ api.get('/history', async (c) => {
     activeTotal,
   });
 
-  const nextOffset = offset + HISTORY_PAGE_SIZE;
   return c.json({
     context,
     activeTotal,
     canReverse: apiAccess.access.canEnforce,
     canAddReversalModNote:
       config.nativeModNotesEnabled && config.reversalNativeModNotesEnabled,
-    entries: entries
-      .slice(0, HISTORY_PAGE_SIZE)
-      .map((entry) => serializeEntry(entry, nowMs, config)),
-    nextOffset: page
-      ? page.nextOffset
-      : entries.length > HISTORY_PAGE_SIZE
-        ? nextOffset
-        : null,
+    entries: entries.map((entry) => serializeEntry(entry, nowMs, config)),
+    nextOffset,
   });
 });
 
@@ -758,10 +719,8 @@ api.post('/settings', async (c) => {
     return c.json({ error: 'all_permission_required' }, 403);
   }
 
-  let payload: Record<string, unknown>;
-  try {
-    payload = await c.req.json<Record<string, unknown>>();
-  } catch {
+  const payload = await readJsonObject(c.req);
+  if (!payload) {
     logWarn('api.settings.save.invalid_json', {
       subredditName: apiAccess.subredditName,
       moderatorUsername: apiAccess.access.username,
@@ -861,10 +820,8 @@ api.post('/recalculate-user-total', async (c) => {
     return c.json({ error: 'all_permission_required' }, 403);
   }
 
-  let payload: Record<string, unknown>;
-  try {
-    payload = await c.req.json<Record<string, unknown>>();
-  } catch {
+  const payload = await readJsonObject(c.req);
+  if (!payload) {
     logWarn('api.recalculate.invalid_json', {
       subredditName: apiAccess.subredditName,
       moderatorUsername: apiAccess.access.username,
@@ -962,10 +919,8 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'posts_permission_required' }, 403);
   }
 
-  let payload: Record<string, unknown>;
-  try {
-    payload = await c.req.json<Record<string, unknown>>();
-  } catch {
+  const payload = await readJsonObject(c.req);
+  if (!payload) {
     logWarn('api.reverse.invalid_json', {
       subredditName: apiAccess.subredditName,
       moderatorUsername: apiAccess.access.username,
@@ -975,15 +930,6 @@ api.post('/reverse', async (c) => {
 
   const entryId = trimString(payload.entryId);
   const reversalReason = trimString(payload.reversalReason);
-  const reversalNote = trimString(payload.reversalNote);
-  const wantsNativeModNote = payload.addNativeModNote !== false;
-  const { configRepository, dashboardRepository, ledgerRepository } =
-    getRepositories();
-  const config = await configRepository.getConfig();
-  const addNativeModNote =
-    config.nativeModNotesEnabled &&
-    config.reversalNativeModNotesEnabled &&
-    wantsNativeModNote;
 
   if (!entryId) {
     logWarn('api.reverse.missing_fields', {
@@ -995,43 +941,20 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'missing_required_fields' }, 400);
   }
 
-  const existingEntry = await ledgerRepository.getLedgerEntry(entryId);
-  if (
-    !existingEntry ||
-    existingEntry.subredditName.toLowerCase() !==
-      apiAccess.subredditName.toLowerCase()
-  ) {
-    logWarn('api.reverse.not_found', {
+  const { configRepository, ledgerRepository } = getRepositories();
+  const nowMs = Date.now();
+  const result = await runReversal(
+    {
+      entryId,
       subredditName: apiAccess.subredditName,
       moderatorUsername: apiAccess.access.username,
-      entryId,
-    });
-    return c.json({ error: 'not_found' }, 404);
-  }
-
-  if (!reversalReason && existingEntry.status !== 'reversed') {
-    return c.json({ error: 'missing_required_fields' }, 400);
-  }
-
-  const nowMs = Date.now();
-  const reversalContext = await getAuthorizedViewContext(
-    trimString(payload.contextToken) ?? undefined,
-    apiAccess.subredditName,
-    dashboardRepository
+      reversalReason,
+      reversalNote: trimString(payload.reversalNote),
+      addNativeModNote: payload.addNativeModNote !== false,
+      nowMs,
+    },
+    { configRepository, ledgerRepository, reddit }
   );
-  const reversalUserScope = getReversalUserScope(existingEntry, reversalContext);
-  const result = await ledgerRepository.reverseLedgerEntry({
-    entryId,
-    reversedAtMs: nowMs,
-    reversedBy: apiAccess.access.username,
-    reversalReason: reversalReason ?? '',
-    addNativeModNote,
-    ...(reversalNote ? { reversalNote } : {}),
-    userKeys: reversalUserScope.userKeys,
-    cacheUserKey: reversalUserScope.cacheUserKey,
-    config,
-    nowMs,
-  });
 
   if (result.status === 'not_found') {
     logWarn('api.reverse.not_found', {
@@ -1040,6 +963,10 @@ api.post('/reverse', async (c) => {
       entryId,
     });
     return c.json({ error: 'not_found' }, 404);
+  }
+
+  if (result.status === 'missing_reason') {
+    return c.json({ error: 'missing_required_fields' }, 400);
   }
 
   if (result.status === 'enforcement_in_progress') {
@@ -1051,46 +978,21 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'enforcement_in_progress' }, 409);
   }
 
-  const claimed = canFinishReversalDelivery(result.entry)
-    ? await ledgerRepository.claimReversalDelivery(entryId)
-    : null;
-  if (!claimed) {
-    const current =
-      (await ledgerRepository.getLedgerEntry(entryId)) ?? result.entry;
-    logInfo(
-      result.status === 'reversed'
-        ? 'api.reverse.ok'
-        : 'api.reverse.already_reversed',
-      buildReversalLogDetails(current, result.activeTotal)
-    );
-    return c.json({
-      status: result.status,
-      activeTotal: result.activeTotal,
-      entry: serializeEntry(current, nowMs, config),
-      sideEffects: getDisplayedSideEffects(current, nowMs),
-    });
+  if ('deliveryStatusUnconfirmed' in result) {
+    return c.json(result);
   }
 
-  const updatedEntry = await executeReversalSideEffects({
-    entry: claimed,
-    activeTotal: result.activeTotal,
-    reddit,
-    config,
-    addNativeModNote: claimed.sideEffects.reversalModNote === 'pending',
-    persistEntry: async (checkpointEntry) => {
-      await ledgerRepository.updateLedgerEntrySideEffects(checkpointEntry);
-    },
-  });
-  await ledgerRepository.updateLedgerEntrySideEffects(updatedEntry);
   logInfo(
-    'api.reverse.ok',
-    buildReversalLogDetails(updatedEntry, result.activeTotal)
+    result.status === 'reversed'
+      ? 'api.reverse.ok'
+      : 'api.reverse.already_reversed',
+    buildReversalLogDetails(result.entry, result.activeTotal)
   );
 
   return c.json({
-    status: 'reversed',
+    status: result.status,
     activeTotal: result.activeTotal,
-    entry: serializeEntry(updatedEntry, nowMs, config),
-    sideEffects: updatedEntry.sideEffects,
+    entry: serializeEntry(result.entry, nowMs, result.config),
+    sideEffects: getDisplayedSideEffects(result.entry, nowMs),
   });
 });

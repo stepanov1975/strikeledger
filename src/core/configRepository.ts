@@ -40,15 +40,9 @@ export type SaveConfigResult =
   | { status: 'conflict'; currentRevision: number }
   | { status: 'invalid'; issues: ConfigValidationIssue[] };
 
-const configKey = 'config';
-const settingsAuditKey = (
-  timestampMs: number,
-  moderatorUsername: string
-): string => `settings_audit:${timestampMs}:${moderatorUsername}`;
-const settingsAuditSnapshotKey = (
-  timestampMs: number,
-  moderatorUsername: string
-): string => `settings_audit_snapshot:${timestampMs}:${moderatorUsername}`;
+export const configKey = 'config';
+const settingsAuditPrefix = 'settings_audit:';
+const settingsAuditSnapshotPrefix = 'settings_audit_snapshot:';
 const settingsAuditSnapshotIndexKey = 'settings_audit_snapshots';
 const SETTINGS_AUDIT_SNAPSHOT_LIMIT = 20;
 const SETTINGS_AUDIT_RECORD_TTL_MS = 365 * 24 * 60 * 60 * 1000;
@@ -141,10 +135,11 @@ export class ConfigRepository {
   }
 
   async getConfig(): Promise<StrikeLedgerConfig> {
-    return applyNativeSettings(
-      await this.getStoredConfig(),
-      await this.getNativeSettingsValues()
-    );
+    const [storedConfig, nativeSettings] = await Promise.all([
+      this.getStoredConfig(),
+      this.getNativeSettingsValues(),
+    ]);
+    return applyNativeSettings(storedConfig, nativeSettings);
   }
 
   async saveConfig(request: SaveConfigRequest): Promise<SaveConfigResult> {
@@ -182,14 +177,12 @@ export class ConfigRepository {
 
         const beforeConfig = canonicalJson(currentConfig);
         const afterConfig = canonicalJson(nextConfig);
-        const auditKey = settingsAuditKey(
-          request.timestampMs,
-          request.moderatorUsername
-        );
-        const snapshotKey = settingsAuditSnapshotKey(
-          request.timestampMs,
-          request.moderatorUsername
-        );
+        // The separator puts current keys after legacy keys at the same score.
+        // Fixed-width revisions then put newer saves first in reverse rank order.
+        const revision = String(nextConfig.revision).padStart(16, '0');
+        const auditId = `${request.timestampMs}~${revision}:${request.moderatorUsername}`;
+        const auditKey = settingsAuditPrefix + auditId;
+        const snapshotKey = settingsAuditSnapshotPrefix + auditId;
         const audit: SettingsAuditRecord = {
           moderatorUsername: request.moderatorUsername,
           timestampMs: request.timestampMs,
@@ -220,14 +213,27 @@ export class ConfigRepository {
     );
 
     if (result.status === 'saved') {
-      await this.pruneOldSettingsSnapshots();
+      try {
+        await this.pruneOldSettingsSnapshots();
+      } catch (error) {
+        logError(
+          'config.settings_audit_prune_failed',
+          { revision: result.config.revision },
+          error
+        );
+      }
     }
 
     return result;
   }
 
-  async getSettingsAudit(limit = 20): Promise<SettingsAuditRecord[]> {
-    const normalizedLimit = Math.max(0, limit);
+  async getSettingsAudit(
+    limit = SETTINGS_AUDIT_SNAPSHOT_LIMIT
+  ): Promise<SettingsAuditRecord[]> {
+    const normalizedLimit = Math.min(
+      SETTINGS_AUDIT_SNAPSHOT_LIMIT,
+      Math.max(0, limit)
+    );
     if (normalizedLimit === 0) {
       return [];
     }
@@ -238,25 +244,20 @@ export class ConfigRepository {
       normalizedLimit - 1,
       { reverse: true }
     );
-    const records: SettingsAuditRecord[] = [];
-
-    for (const snapshotKey of snapshotKeys) {
-      const snapshot = parseJson<SettingsAuditSnapshotRecord>(
-        await this.store.get(snapshotKey)
+    // Each audit record and its snapshot share an ID, including older records.
+    const auditKeys = snapshotKeys
+      .filter((key) => key.startsWith(settingsAuditSnapshotPrefix))
+      .map(
+        (key) => settingsAuditPrefix + key.slice(settingsAuditSnapshotPrefix.length)
       );
-      if (!snapshot) {
-        continue;
-      }
-
-      const audit = parseJson<SettingsAuditRecord>(
-        await this.store.get(snapshot.auditKey)
-      );
-      if (audit) {
-        records.push(audit);
-      }
+    if (auditKeys.length === 0) {
+      return [];
     }
 
-    return records;
+    const records = await this.store.mGet(auditKeys);
+    return records
+      .map(parseJson<SettingsAuditRecord>)
+      .filter((record) => record !== null);
   }
 
   private async pruneOldSettingsSnapshots(): Promise<void> {

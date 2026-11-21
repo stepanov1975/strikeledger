@@ -1,10 +1,10 @@
-import { Hono } from 'hono';
-import type { MenuItemRequest, UiResponse } from '@devvit/web/shared';
+import { Hono, type HonoRequest } from 'hono';
+import type { UiResponse } from '@devvit/web/shared';
 import { reddit, redis, settings } from '@devvit/web/server';
 import type { Comment, Post } from '@devvit/web/server';
 import type { FormField } from '@devvit/shared-types/shared/form.js';
 import type { T1, T3 } from '@devvit/shared-types/tid.js';
-import { DEFAULT_CONFIG, getRulePoints } from '../core/config';
+import { DEFAULT_CONFIG } from '../core/config';
 import { ConfigRepository } from '../core/configRepository';
 import {
   DashboardRepository,
@@ -20,6 +20,7 @@ import {
 } from '../core/domain';
 import {
   createFormNonceRecordTimes,
+  enforcementRuleOptionLabel,
   getEnabledRules,
   type TargetAuthorSnapshot,
 } from '../core/enforcement';
@@ -30,6 +31,8 @@ import {
 } from '../core/ledgerRepository';
 import { logError, logInfo, logWarn } from '../core/logging';
 import { getModeratorAccess, type ModeratorAccess } from './permissions';
+import { readJsonObject } from './requestBody';
+import { getCurrentSubredditName } from './subredditContext';
 
 export const menu = new Hono();
 
@@ -220,7 +223,7 @@ const saveBootstrapAndNavigate = async (
 
 const buildRuleOptions = (config: StrikeLedgerConfig, action: StrikeAction) =>
   getEnabledRules(config).map((rule) => ({
-    label: `${rule.label} (+${getRulePoints(config, rule, action)})`,
+    label: enforcementRuleOptionLabel(config, rule, action),
     value: rule.id,
   }));
 
@@ -303,16 +306,13 @@ const snapshotAuthor = (
 
 const buildNonceRecord = (
   target: Post | Comment,
+  author: TargetAuthorSnapshot,
   targetKind: TargetKind,
   action: StrikeAction,
   moderatorUsername: string,
-  nowMs: number
-): FormNonceRecord | null => {
-  const author = snapshotAuthor(target.authorId, target.authorName);
-  if (!author) {
-    return null;
-  }
-
+  nowMs: number,
+  config: StrikeLedgerConfig
+): FormNonceRecord => {
   const nonce = crypto.randomUUID();
   const times = createFormNonceRecordTimes(nowMs);
 
@@ -327,22 +327,66 @@ const buildNonceRecord = (
       ? { authorName: author.authorName }
       : {}),
     action,
+    ruleOptions: buildRuleOptions(config, action),
     moderatorUsername,
     ...times,
   };
 };
 
+const unavailableTarget: UiResponse = {
+  showToast: 'StrikeLedger could not load the selected content.',
+};
+
+const readTargetRequest = async (request: HonoRequest) => {
+  const body = await readJsonObject(request);
+  const targetId = body?.targetId;
+  if (typeof targetId !== 'string' || targetId.length === 0) {
+    return null;
+  }
+  const targetKind: TargetKind = body?.location === 'comment' ? 'comment' : 'post';
+  return { targetId, targetKind };
+};
+
+const loadMenuTarget = async (
+  targetId: string,
+  targetKind: TargetKind
+): Promise<Post | Comment | null> => {
+  try {
+    const target = targetKind === 'post'
+      ? await reddit.getPostById(targetId as T3)
+      : await reddit.getCommentById(targetId as T1);
+    const subredditName = await getCurrentSubredditName();
+    if (
+      target.id !== targetId ||
+      target.subredditName.toLowerCase() !== subredditName.toLowerCase()
+    ) {
+      logWarn('menu.target_mismatch', {
+        targetId,
+        targetKind,
+        subredditName,
+        returnedTargetId: target.id,
+        returnedSubredditName: target.subredditName,
+      });
+      return null;
+    }
+
+    return target;
+  } catch (error) {
+    logError('menu.target_unavailable', { targetId, targetKind }, error);
+    return null;
+  }
+};
+
 const openEnforcementForm = async (
-  request: MenuItemRequest,
+  targetId: string,
   action: StrikeAction,
   targetKind: TargetKind
 ): Promise<UiResponse> => {
   const nowMs = Date.now();
-  const config = await getConfigRepository().getConfig();
-  const target =
-    targetKind === 'post'
-      ? await reddit.getPostById(request.targetId as T3)
-      : await reddit.getCommentById(request.targetId as T1);
+  const target = await loadMenuTarget(targetId, targetKind);
+  if (!target) {
+    return unavailableTarget;
+  }
   const access = await getModeratorAccess(target.subredditName);
 
   if (!access?.canEnforce) {
@@ -358,14 +402,8 @@ const openEnforcementForm = async (
     };
   }
 
-  const nonceRecord = buildNonceRecord(
-    target,
-    targetKind,
-    action,
-    access.username,
-    nowMs
-  );
-  if (!nonceRecord) {
+  const author = snapshotAuthor(target.authorId, target.authorName);
+  if (!author) {
     logWarn('menu.enforcement.no_author', {
       action,
       targetKind,
@@ -376,6 +414,16 @@ const openEnforcementForm = async (
     return { showToast: 'StrikeLedger cannot warn content without an author.' };
   }
 
+  const config = await getConfigRepository().getConfig();
+  const nonceRecord = buildNonceRecord(
+    target,
+    author,
+    targetKind,
+    action,
+    access.username,
+    nowMs,
+    config
+  );
   await getRepository().saveFormNonce(nonceRecord);
   logInfo('menu.enforcement.form_opened', {
     action,
@@ -415,15 +463,15 @@ const buildViewContext = (
 };
 
 const openTargetDashboardView = async (
-  request: MenuItemRequest,
+  targetId: string,
   targetKind: TargetKind,
   view: Extract<DashboardView, 'history' | 'profile'>
 ): Promise<UiResponse> => {
   const nowMs = Date.now();
-  const target =
-    targetKind === 'post'
-      ? await reddit.getPostById(request.targetId as T3)
-      : await reddit.getCommentById(request.targetId as T1);
+  const target = await loadMenuTarget(targetId, targetKind);
+  if (!target) {
+    return unavailableTarget;
+  }
   const access = await getModeratorAccess(target.subredditName);
 
   if (!access?.canRead) {
@@ -435,16 +483,6 @@ const openTargetDashboardView = async (
       moderatorUsername: access?.username,
     });
     return { showToast: 'StrikeLedger requires moderator permission.' };
-  }
-
-  const resolution = await resolveDashboardPost(
-    target.subredditName,
-    access,
-    access.canManage,
-    nowMs
-  );
-  if ('response' in resolution) {
-    return resolution.response;
   }
 
   const viewContext = buildViewContext(
@@ -464,6 +502,16 @@ const openTargetDashboardView = async (
     return { showToast: 'StrikeLedger cannot open a profile without an author.' };
   }
 
+  const resolution = await resolveDashboardPost(
+    target.subredditName,
+    access,
+    access.canManage,
+    nowMs
+  );
+  if ('response' in resolution) {
+    return resolution.response;
+  }
+
   await getDashboardRepository().saveViewContext(viewContext);
   return saveBootstrapAndNavigate(
     resolution.post,
@@ -477,19 +525,19 @@ const openTargetDashboardView = async (
 
 const openSettingsDashboard = async (): Promise<UiResponse> => {
   const nowMs = Date.now();
-  const subreddit = await reddit.getCurrentSubreddit();
-  const access = await getModeratorAccess(subreddit.name);
+  const subredditName = await getCurrentSubredditName();
+  const access = await getModeratorAccess(subredditName);
 
   if (!access?.canRead) {
     logWarn('menu.settings.denied', {
-      subredditName: subreddit.name,
+      subredditName,
       moderatorUsername: access?.username,
     });
     return { showToast: 'StrikeLedger requires moderator permission.' };
   }
 
   const resolution = await resolveDashboardPost(
-    subreddit.name,
+    subredditName,
     access,
     true,
     nowMs
@@ -500,61 +548,47 @@ const openSettingsDashboard = async (): Promise<UiResponse> => {
 
   return saveBootstrapAndNavigate(
     resolution.post,
-    subreddit.name,
+    subredditName,
     access,
     'settings',
     nowMs
   );
 };
 
-menu.post('/warn-post', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  return c.json<UiResponse>(await openEnforcementForm(request, 'warn', 'post'));
-});
+const enforcementMenuRoutes = [
+  ['/warn-post', 'warn', 'post'],
+  ['/warn-comment', 'warn', 'comment'],
+  ['/warn-remove-post', 'warn_remove', 'post'],
+  ['/warn-remove-comment', 'warn_remove', 'comment'],
+  ['/warn-nsfw-post', 'warn_nsfw', 'post'],
+] as const;
 
-menu.post('/warn-comment', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  return c.json<UiResponse>(
-    await openEnforcementForm(request, 'warn', 'comment')
-  );
-});
+for (const [path, action, targetKind] of enforcementMenuRoutes) {
+  menu.post(path, async (c) => {
+    const target = await readTargetRequest(c.req);
+    return c.json<UiResponse>(
+      target
+        ? await openEnforcementForm(target.targetId, action, targetKind)
+        : unavailableTarget
+    );
+  });
+}
 
-menu.post('/warn-remove-post', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  return c.json<UiResponse>(
-    await openEnforcementForm(request, 'warn_remove', 'post')
-  );
-});
+const dashboardTargetRoutes = [
+  ['/history', 'history'],
+  ['/profile', 'profile'],
+] as const;
 
-menu.post('/warn-remove-comment', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  return c.json<UiResponse>(
-    await openEnforcementForm(request, 'warn_remove', 'comment')
-  );
-});
-
-menu.post('/warn-nsfw-post', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  return c.json<UiResponse>(
-    await openEnforcementForm(request, 'warn_nsfw', 'post')
-  );
-});
-
-menu.post('/history', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  const targetKind = request.location === 'comment' ? 'comment' : 'post';
-  return c.json<UiResponse>(
-    await openTargetDashboardView(request, targetKind, 'history')
-  );
-});
-
-menu.post('/profile', async (c) => {
-  const request = await c.req.json<MenuItemRequest>();
-  const targetKind = request.location === 'comment' ? 'comment' : 'post';
-  return c.json<UiResponse>(
-    await openTargetDashboardView(request, targetKind, 'profile')
-  );
-});
+for (const [path, view] of dashboardTargetRoutes) {
+  menu.post(path, async (c) => {
+    const target = await readTargetRequest(c.req);
+    return c.json<UiResponse>(
+      target
+        ? await openTargetDashboardView(target.targetId, target.targetKind, view)
+        : unavailableTarget
+    );
+  });
+}
 
 menu.post('/settings', async (c) =>
   c.json<UiResponse>(await openSettingsDashboard())

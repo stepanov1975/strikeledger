@@ -95,6 +95,7 @@ const loadMenu = async (
     target?: Record<string, unknown>;
     dashboard?: Record<string, unknown>;
     dashboardReadError?: Error;
+    subredditName?: string;
   } = {}
 ) => {
   vi.resetModules();
@@ -124,18 +125,20 @@ const loadMenu = async (
     getCommentById: vi.fn(async () => target),
     submitCustomPost: vi.fn(async () => dashboard),
   };
+  const settings = { getAll: vi.fn(async () => ({})) };
 
   vi.doMock('@devvit/web/server', () => ({
+    context: { subredditName: options.subredditName },
     reddit,
     redis,
-    settings: { getAll: vi.fn(async () => ({})) },
+    settings,
   }));
   vi.doMock('../core/devvitRedisStore', () => ({
     DevvitRedisStore: MenuStoreMock,
   }));
 
   const { menu } = await import('./menu');
-  return { menu, reddit, redis };
+  return { menu, reddit, redis, settings };
 };
 
 const requestMenu = (path: string, body: Record<string, unknown> = {}) =>
@@ -203,8 +206,95 @@ describe('menu helpers', () => {
 });
 
 describe('menu routes', () => {
+  it.each(['/warn-post', '/warn-nsfw-post', '/history', '/profile'])(
+    'rejects a malformed target request on %s before contacting Reddit',
+    async (path) => {
+      const { menu, reddit, redis, settings } = await loadMenu(['all']);
+
+      const response = await menu.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: 'null',
+      });
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        showToast: 'StrikeLedger could not load the selected content.',
+      });
+      expect(reddit.getPostById).not.toHaveBeenCalled();
+      expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(settings.getAll).not.toHaveBeenCalled();
+      expect(redis.values.size).toBe(0);
+    }
+  );
+
+  it('opens Settings using the request subreddit without another Reddit lookup', async () => {
+    const { menu, reddit, redis } = await loadMenu(['posts'], {
+      subredditName: 'testsub',
+    });
+    await saveDashboardRecord(redis);
+
+    const response = await menu.request(requestMenu('/settings'));
+
+    await expect(response.json()).resolves.toHaveProperty('navigateTo');
+    expect(reddit.getCurrentSubreddit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/warn-post', 'post', 'getPostById'],
+    ['/warn-comment', 'comment', 'getCommentById'],
+    ['/history', 'post', 'getPostById'],
+    ['/profile', 'comment', 'getCommentById'],
+  ] as const)('reports a stale target on %s', async (route, location, lookup) => {
+    const { menu, reddit, redis, settings } = await loadMenu(['all']);
+    reddit[lookup].mockRejectedValueOnce(new Error('Target disappeared'));
+
+    const response = await menu.request(requestMenu(route, {
+      targetId: location === 'post' ? 't3_target' : 't1_target',
+      location,
+    }));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      showToast: 'StrikeLedger could not load the selected content.',
+    });
+    expect(settings.getAll).not.toHaveBeenCalled();
+    expect(reddit.submitCustomPost).not.toHaveBeenCalled();
+    expect(redis.values.size).toBe(0);
+  });
+
+  it.each([
+    ['/warn-post', 'post', 't3_target', { subredditName: 'othersub' }],
+    ['/history', 'post', 't3_target', { subredditName: 'othersub' }],
+    ['/warn-comment', 'comment', 't1_target', { id: 't1_other' }],
+    ['/profile', 'comment', 't1_target', { id: 't1_other' }],
+  ] as const)(
+    'rejects a target outside the requested identity or subreddit on %s',
+    async (path, location, targetId, target) => {
+      const { menu, reddit, redis, settings } = await loadMenu(['all'], {
+        target,
+        subredditName: 'testsub',
+      });
+
+      const response = await menu.request(
+        requestMenu(path, { targetId, location })
+      );
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        showToast: 'StrikeLedger could not load the selected content.',
+      });
+      expect(reddit.getCurrentUser).not.toHaveBeenCalled();
+      expect(reddit.getModerators).not.toHaveBeenCalled();
+      expect(reddit.getCurrentSubreddit).not.toHaveBeenCalled();
+      expect(reddit.submitCustomPost).not.toHaveBeenCalled();
+      expect(settings.getAll).not.toHaveBeenCalled();
+      expect(redis.values.size).toBe(0);
+      expect(redis.sortedSets.size).toBe(0);
+    }
+  );
+
   it('denies Warn without creating a form or nonce when enforcement permission is missing', async () => {
-    const { menu, redis } = await loadMenu(['wiki']);
+    const { menu, redis, settings } = await loadMenu(['wiki']);
 
     const response = await menu.request(requestMenu('/warn-post'));
     const body = await response.json();
@@ -213,6 +303,7 @@ describe('menu routes', () => {
       showToast: 'StrikeLedger requires posts or all moderator permission.',
     });
     expect(body).not.toHaveProperty('showForm');
+    expect(settings.getAll).not.toHaveBeenCalled();
     expect(
       Array.from(redis.values.keys()).filter((key) => key.startsWith('form_nonce:'))
     ).toHaveLength(0);
@@ -230,7 +321,9 @@ describe('menu routes', () => {
   });
 
   it('persists an enforcement nonce before showing the form', async () => {
-    const { menu, redis } = await loadMenu(['posts']);
+    const { menu, reddit, redis } = await loadMenu(['posts'], {
+      subredditName: 'TESTSUB',
+    });
 
     const response = await menu.request(requestMenu('/warn-post'));
     const body = await response.json();
@@ -238,7 +331,14 @@ describe('menu routes', () => {
       (field: { name: string }) => field.name === 'formNonce'
     ).defaultValue[0];
 
-    expect(redis.values.get(`form_nonce:${nonce}`)).toContain('t3_target');
+    const record = JSON.parse(redis.values.get(`form_nonce:${nonce}`)!);
+    expect(record).toMatchObject({
+      targetId: 't3_target',
+      ruleOptions: body.showForm.form.fields.find(
+        (field: { name: string }) => field.name === 'ruleId'
+      ).options,
+    });
+    expect(reddit.getCurrentSubreddit).not.toHaveBeenCalled();
   });
 
   it('creates and stores the dashboard when a manager opens History without one', async () => {
@@ -255,20 +355,18 @@ describe('menu routes', () => {
     expect(redis.values.get('dashboard_post_id')).toContain('t3_dashboard');
   });
 
-  it('rejects an authorless Profile without saving a view context', async () => {
-    const { menu, redis } = await loadMenu(['posts'], {
+  it('rejects an authorless Profile before creating the dashboard', async () => {
+    const { menu, reddit, redis } = await loadMenu(['all'], {
       target: { authorId: undefined, authorName: undefined },
     });
-    await saveDashboardRecord(redis);
 
     const response = await menu.request(requestMenu('/profile'));
 
     await expect(response.json()).resolves.toEqual({
       showToast: 'StrikeLedger cannot open a profile without an author.',
     });
-    expect(
-      Array.from(redis.values.keys()).filter((key) => key.startsWith('view_context:'))
-    ).toHaveLength(0);
+    expect(reddit.submitCustomPost).not.toHaveBeenCalled();
+    expect(redis.values.size).toBe(0);
   });
 
   it('saves target-only History context when the target has no author', async () => {
@@ -317,6 +415,44 @@ describe('menu routes', () => {
     await expect(retry.json()).resolves.toHaveProperty('navigateTo');
     expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
   });
+
+  it.each([false, true])(
+    'finishes the same dashboard when the first save rejects, committed: %s',
+    async (committed) => {
+      const { menu, redis, reddit } = await loadMenu(['all']);
+      const runTransaction = redis.runTransaction.bind(redis);
+      const transaction = vi.spyOn(redis, 'runTransaction');
+      const write = vi.spyOn(redis, 'set');
+      reddit.submitCustomPost.mockImplementationOnce(async () => {
+        transaction.mockImplementationOnce(async (keys, operation) => {
+          if (committed) {
+            await runTransaction(keys, operation);
+          }
+          throw new Error('Redis completion acknowledgement unavailable.');
+        });
+        return dashboardPost();
+      });
+
+      const response = await menu.request(requestMenu('/settings'));
+      await expect(response.json()).resolves.toMatchObject({
+        navigateTo: { url: 'https://reddit.com/r/testsub/comments/dashboard' },
+      });
+      expect(redis.values.get('dashboard_post_id')).toContain('t3_dashboard');
+      expect(redis.values.has('dashboard_post_creation')).toBe(false);
+      expect(
+        transaction.mock.calls.filter(([keys]) =>
+          keys.includes('dashboard_post_creation')
+        )
+      ).toHaveLength(3);
+      expect(
+        write.mock.calls.filter(([key]) => key === 'dashboard_post_id')
+      ).toHaveLength(1);
+
+      const reopen = await menu.request(requestMenu('/settings'));
+      await expect(reopen.json()).resolves.toHaveProperty('navigateTo');
+      expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('navigates to the stored dashboard with saved History bootstrap state', async () => {
     const { menu, redis } = await loadMenu(['posts']);

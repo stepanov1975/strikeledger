@@ -249,40 +249,55 @@ describe('dashboard startup', () => {
     ).toHaveLength(1);
   });
 
-  it('finishes recorded reversal delivery without asking for a new reason', async () => {
-    devvitClient.mode = 'expanded';
-    const entry = {
-      ...historyEntry,
-      status: 'reversed',
-      canFinishReversalDelivery: true,
-    };
-    const fetchMock = vi.fn(
-      async (input: string | URL | Request, options?: RequestInit) => {
-        switch (String(input)) {
-          case '/api/bootstrap':
-            return jsonResponse(expandedBootstrap('history'));
-          case '/api/reverse':
-            expect(JSON.parse(String(options?.body))).toEqual({
-              entryId: entry.entryId,
-              contextToken: 'view-token',
-            });
-            return jsonResponse({ status: 'reversed', activeTotal: 0 });
-          default:
-            return jsonResponse(historyResponse(true, [entry]));
+  it.each([
+    [0, false, 'Reversal delivery processed. See History for the outcome.'],
+    [
+      0,
+      true,
+      'Reversal recorded. Final Reddit delivery status could not be confirmed.',
+    ],
+    [null, true, 'Reversal recorded. Active total is unavailable.'],
+  ] as const)(
+    'finishes recorded reversal delivery without a new reason when total is %s and delivery unconfirmed is %s',
+    async (activeTotal, unconfirmed, expectedNotice) => {
+      devvitClient.mode = 'expanded';
+      const entry = {
+        ...historyEntry,
+        status: 'reversed',
+        canFinishReversalDelivery: true,
+      };
+      const fetchMock = vi.fn(
+        async (input: string | URL | Request, options?: RequestInit) => {
+          switch (String(input)) {
+            case '/api/bootstrap':
+              return jsonResponse(expandedBootstrap('history'));
+            case '/api/reverse':
+              expect(JSON.parse(String(options?.body))).toEqual({
+                entryId: entry.entryId,
+                contextToken: 'view-token',
+              });
+              return jsonResponse({
+                status: 'reversed',
+                activeTotal,
+                ...(unconfirmed ? { deliveryStatusUnconfirmed: true } : {}),
+              });
+            default:
+              return jsonResponse(historyResponse(true, [entry]));
+          }
         }
-      }
-    );
-    vi.stubGlobal('fetch', fetchMock);
-    await import('./dashboard');
-    await waitFor(() => buttonByText('Finish reversal'));
-    buttonByText('Finish reversal').click();
-    await waitFor(() =>
-      expect(document.querySelector('.notice')?.textContent).toContain(
-        'Reversal delivery processed'
-      )
-    );
-    expect(document.querySelector('dialog')).toBeNull();
-  });
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      await import('./dashboard');
+      await waitFor(() => buttonByText('Finish reversal'));
+      buttonByText('Finish reversal').click();
+      await waitFor(() =>
+        expect(document.querySelector('.notice')?.textContent).toBe(
+          expectedNotice
+        )
+      );
+      expect(document.querySelector('dialog')).toBeNull();
+    }
+  );
 
   it('reuses the in-flight expanded bootstrap request for duplicate expanded callbacks', async () => {
     devvitClient.mode = 'expanded';
@@ -329,6 +344,152 @@ describe('dashboard startup', () => {
       expect(document.querySelector('.shell')).not.toBeNull()
     );
   });
+
+  it.each([
+    ['another expanded notification', false],
+    ['clicking the selected Admin tab', true],
+  ] as const)(
+    'keeps an Admin draft after %s',
+    async (_trigger, viaTab) => {
+      devvitClient.mode = 'expanded';
+      const fetchMock = vi.fn(async (input: string | URL | Request) =>
+        String(input) === '/api/bootstrap'
+          ? jsonResponse(expandedBootstrap('settings'))
+          : jsonResponse({ ...settingsResponse, canManage: true })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await import('./dashboard');
+      await waitFor(() => buttonByText('Save admin changes'));
+      const draft =
+        document.querySelector<HTMLTextAreaElement>('.config-json-editor')!;
+      draft.value = '{"rules": []}';
+
+      if (viaTab) {
+        buttonByText('Admin').click();
+      } else {
+        devvitClient.listeners[0]?.('expanded');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(draft.isConnected).toBe(true);
+      expect(draft.value).toBe('{"rules": []}');
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        '/api/bootstrap',
+        '/api/settings',
+      ]);
+    }
+  );
+
+  it('refreshes the selected History tab when it is clicked again', async () => {
+    devvitClient.mode = 'expanded';
+    let historyRequests = 0;
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === '/api/bootstrap') {
+        return jsonResponse(expandedBootstrap('history'));
+      }
+      historyRequests += 1;
+      const ruleLabel =
+        historyRequests === 1 ? 'Original rule' : 'Updated rule';
+      return jsonResponse(
+        historyResponse(false, [{ ...historyEntry, ruleLabel }])
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await import('./dashboard');
+    await waitFor(() =>
+      expect(document.querySelector('.content')?.textContent).toContain(
+        'Original rule'
+      )
+    );
+    buttonByText('History').click();
+    await waitFor(() =>
+      expect(document.querySelector('.content')?.textContent).toContain(
+        'Updated rule'
+      )
+    );
+    expect(historyRequests).toBe(2);
+  });
+
+  it('loads one preview per inline mode entry', async () => {
+    const firstPreview = deferred<Response>();
+    let previews = 0;
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      switch (String(input)) {
+        case '/api/inline-profile-preview':
+          previews += 1;
+          return previews === 1
+            ? firstPreview.promise
+            : jsonResponse({ status: 'unavailable' });
+        case '/api/bootstrap':
+          return jsonResponse(expandedBootstrap('settings'));
+        default:
+          return jsonResponse(settingsResponse);
+      }
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await import('./dashboard');
+    devvitClient.listeners[0]?.('inline');
+    firstPreview.resolve(jsonResponse({ status: 'history' }));
+    await waitFor(() => buttonByText('Open History'));
+    devvitClient.listeners[0]?.('inline');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(previews).toBe(1);
+    buttonByText('Open History');
+
+    devvitClient.mode = 'expanded';
+    devvitClient.listeners[0]?.('expanded');
+    await waitFor(() =>
+      expect(document.querySelector('.content h2')).not.toBeNull()
+    );
+
+    devvitClient.mode = 'inline';
+    devvitClient.listeners[0]?.('inline');
+    await waitFor(() => buttonByText('Open StrikeLedger'));
+    expect(previews).toBe(2);
+  });
+
+  it.each([
+    ['/api/bootstrap', 'another expanded notification', false],
+    ['/api/settings', 'another expanded notification', false],
+    ['/api/settings', 'clicking the selected Admin tab', true],
+  ] as const)(
+    'retries a failed expanded startup from %s after %s',
+    async (failureUrl, _trigger, viaTab) => {
+      devvitClient.mode = 'expanded';
+      let failed = false;
+      const fetchMock = vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === failureUrl && !failed) {
+          failed = true;
+          return jsonResponse({}, 503);
+        }
+        return url === '/api/bootstrap'
+          ? jsonResponse(expandedBootstrap('settings'))
+          : jsonResponse({ ...settingsResponse, canManage: true });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await import('./dashboard');
+      await waitFor(() =>
+        expect(document.querySelector('.error')?.textContent).toContain('503')
+      );
+
+      if (viaTab) {
+        buttonByText('Admin').click();
+      } else {
+        devvitClient.listeners[0]?.('expanded');
+      }
+      await waitFor(() => buttonByText('Save admin changes'));
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(
+        failureUrl === '/api/bootstrap'
+          ? ['/api/bootstrap', '/api/bootstrap', '/api/settings']
+          : ['/api/bootstrap', '/api/settings', '/api/settings']
+      );
+    }
+  );
 
   it('starts a fresh bootstrap after inline re-entry and ignores the stale response', async () => {
     devvitClient.mode = 'expanded';
@@ -566,6 +727,29 @@ describe('dashboard startup', () => {
     ).toBe(false);
   });
 
+  it('links Reddit-relative History targets to Reddit in both layouts', async () => {
+    devvitClient.mode = 'expanded';
+    const targetPermalink = '/r/testsub/comments/example';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) =>
+        String(input) === '/api/bootstrap'
+          ? jsonResponse(expandedBootstrap('history'))
+          : jsonResponse(historyResponse(false, [{ ...historyEntry, targetPermalink }]))
+      )
+    );
+
+    await import('./dashboard');
+    await waitFor(() =>
+      expect(
+        Array.from(
+          document.querySelectorAll<HTMLAnchorElement>('.content a'),
+          ({ href }) => href
+        )
+      ).toEqual(Array(2).fill(`https://www.reddit.com${targetPermalink}`))
+    );
+  });
+
   it('renders Reverse controls only when History grants reversal permission', async () => {
     devvitClient.mode = 'expanded';
     const fetchMock = vi.fn((input: string | URL | Request) => {
@@ -728,11 +912,278 @@ describe('dashboard startup', () => {
       ).toBe(true)
     );
     await waitFor(() =>
-      expect(document.body.textContent).toContain('Strike reversed. Active total: 0.')
+      expect(document.querySelector('.notice')?.textContent).toBe(
+        'Strike reversed.'
+      )
     );
   });
 
-  it('shows the current revision when an Admin save conflicts', async () => {
+  it('removes the open reversal dialog when History returns inline', async () => {
+    devvitClient.mode = 'expanded';
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      switch (String(input)) {
+        case '/api/bootstrap':
+          return jsonResponse(expandedBootstrap('history'));
+        case '/api/inline-profile-preview':
+          return jsonResponse({ status: 'unavailable' });
+        default:
+          return jsonResponse(historyResponse(true));
+      }
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await import('./dashboard');
+    await waitFor(() => buttonByText('Reverse'));
+    buttonByText('Reverse').click();
+    const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
+    expect(dialog.open).toBe(true);
+
+    devvitClient.mode = 'inline';
+    devvitClient.listeners[0]?.('inline');
+    await waitFor(() => buttonByText('Open StrikeLedger'));
+    expect(document.querySelector('dialog')).toBeNull();
+
+    dialog.querySelector<HTMLTextAreaElement>('textarea')!.value = 'Stale reason';
+    dialog.querySelector<HTMLFormElement>('form')!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true })
+    );
+    await Promise.resolve();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url) === '/api/reverse')
+    ).toBe(false);
+  });
+
+  it.each(['success', 'failure'])(
+    'keeps the latest reversal snapshot when an older History refresh returns %s',
+    async (olderResult) => {
+      devvitClient.mode = 'expanded';
+      const entries = [historyEntry, { ...historyEntry, entryId: 'entry-2' }];
+      const older = deferred<Response>();
+      const newer = deferred<Response>();
+      let historyRequests = 0;
+      const fetchMock = vi.fn(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/bootstrap') {
+            return jsonResponse(expandedBootstrap('history'));
+          }
+          if (url === '/api/reverse') {
+            const { entryId } = JSON.parse(String(init?.body)) as {
+              entryId: string;
+            };
+            return jsonResponse({
+              status: 'reversed',
+              activeTotal: entryId === 'entry-1' ? 0 : 1,
+            });
+          }
+          historyRequests += 1;
+          if (historyRequests === 1) {
+            return jsonResponse({
+              ...historyResponse(true, entries),
+              activeTotal: 2,
+            });
+          }
+          return historyRequests === 2 ? older.promise : newer.promise;
+        }
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await import('./dashboard');
+      await waitFor(() =>
+        expect(document.querySelectorAll('tbody button')).toHaveLength(2)
+      );
+      const buttons =
+        document.querySelectorAll<HTMLButtonElement>('tbody button');
+      for (const [index, button] of [...buttons].reverse().entries()) {
+        button.click();
+        document.querySelector<HTMLTextAreaElement>('dialog textarea')!.value =
+          'Moderator mistake';
+        document
+          .querySelector<HTMLFormElement>('dialog form')!
+          .dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true })
+          );
+        await waitFor(() => expect(historyRequests).toBe(index + 2));
+      }
+
+      newer.resolve(
+        jsonResponse({
+          ...historyResponse(
+            true,
+            entries.map((entry) => ({ ...entry, status: 'reversed' }))
+          ),
+          activeTotal: 0,
+        })
+      );
+      await waitFor(() =>
+        expect(document.querySelector('.metric-value')?.textContent).toBe('0')
+      );
+
+      older.resolve(
+        olderResult === 'success'
+          ? jsonResponse(
+              historyResponse(true, [
+                entries[0]!,
+                { ...entries[1]!, status: 'reversed' },
+              ])
+            )
+          : jsonResponse({}, 503)
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(document.querySelector('.metric-value')?.textContent).toBe('0');
+      expect(document.querySelectorAll('tbody button')).toHaveLength(0);
+      expect(document.querySelector('.content > .error')).toBeNull();
+      expect(document.querySelector('.notice')?.textContent).toBe(
+        'Strike reversed.'
+      );
+    }
+  );
+
+  it('keeps refreshed History visible when a concurrent reversal POST fails', async () => {
+    devvitClient.mode = 'expanded';
+    const older = deferred<Response>();
+    const first = {
+      ...historyEntry,
+      status: 'reversed',
+      canFinishReversalDelivery: true,
+    };
+    const second = { ...first, entryId: 'entry-2' };
+    let historyRequests = 0;
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/bootstrap') {
+          return jsonResponse(expandedBootstrap('history'));
+        }
+        if (url === '/api/reverse') {
+          const body = JSON.parse(String(init?.body)) as { entryId: string };
+          return body.entryId === first.entryId
+            ? older.promise
+            : jsonResponse({ status: 'reversed', activeTotal: 0 });
+        }
+        historyRequests += 1;
+        return jsonResponse(
+          historyResponse(true, [
+            first,
+            historyRequests === 1
+              ? second
+              : {
+                  ...second,
+                  ruleLabel: 'Current History rule',
+                  canFinishReversalDelivery: false,
+                },
+          ])
+        );
+      }
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await import('./dashboard');
+    await waitFor(() =>
+      expect(document.querySelectorAll('tbody button')).toHaveLength(2)
+    );
+    const buttons = document.querySelectorAll<HTMLButtonElement>('tbody button');
+    buttons[0]!.click();
+    buttons[1]!.click();
+    await waitFor(() =>
+      expect(document.querySelector('.content')?.textContent).toContain(
+        'Current History rule'
+      )
+    );
+
+    older.resolve(jsonResponse({}, 503));
+    await waitFor(() =>
+      expect(document.querySelector('.content .error')?.textContent).toContain(
+        'Reversal failed with 503.'
+      )
+    );
+    expect(document.querySelector('.content')?.textContent).toContain(
+      'Current History rule'
+    );
+    expect(document.querySelectorAll('tbody button')).toHaveLength(1);
+    expect(document.querySelector('.content .notice')?.textContent).toContain(
+      'Reversal delivery processed.'
+    );
+  });
+
+  it.each(['Save admin changes', 'Save imported JSON'])(
+    'locks both Admin save paths while %s is pending and restores the draft on failure',
+    async (saveLabel) => {
+      devvitClient.mode = 'expanded';
+      const pending = deferred<Response>();
+      const fetchMock = vi.fn(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/bootstrap') {
+            return jsonResponse(expandedBootstrap('settings'));
+          }
+          if (url === '/api/settings' && init?.method === 'POST') {
+            return pending.promise;
+          }
+          return jsonResponse({ ...settingsResponse, canManage: true });
+        }
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await import('./dashboard');
+      await waitFor(() => buttonByText('Add rule'));
+      buttonByText('Add rule').click();
+      const editor =
+        document.querySelector<HTMLFormElement>('.settings-editor')!;
+      const ruleLabel = editor.querySelector<HTMLInputElement>(
+        '[data-rule-field="label"]'
+      )!;
+      ruleLabel.value = 'Draft rule';
+      const jsonDraft = editor.querySelector<HTMLTextAreaElement>(
+        '.config-json-editor'
+      )!;
+      const jsonValue = JSON.stringify({
+        schemaVersion: 1,
+        rules: [{ id: 'rule-1', label: 'Draft rule', enabled: true }],
+      });
+      jsonDraft.value = jsonValue;
+      const manualSave = buttonByText('Save admin changes');
+      const jsonSave = buttonByText('Save imported JSON');
+
+      buttonByText(saveLabel).click();
+
+      for (const element of [
+        ruleLabel,
+        jsonDraft,
+        manualSave,
+        jsonSave,
+        buttonByText('Add rule'),
+      ]) {
+        expect(element.matches(':disabled')).toBe(true);
+      }
+      expect(buttonByText('History').matches(':disabled')).toBe(false);
+      manualSave.click();
+      jsonSave.click();
+      editor.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true })
+      );
+      expect(
+        fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')
+      ).toHaveLength(1);
+
+      pending.resolve(
+        jsonResponse({ status: 'conflict', currentRevision: 2 }, 409)
+      );
+      await waitFor(() => expect(manualSave.matches(':disabled')).toBe(false));
+
+      expect(jsonSave.matches(':disabled')).toBe(false);
+      expect(buttonByText('Remove').matches(':disabled')).toBe(true);
+      expect(ruleLabel.matches(':disabled')).toBe(false);
+      expect(ruleLabel.value).toBe('Draft rule');
+      expect(jsonDraft.value).toBe(jsonValue);
+      expect(editor.textContent).toContain(
+        'Settings changed. Current revision: 2.'
+      );
+    }
+  );
+
+  it('keeps the Admin editor open when a save conflicts', async () => {
     devvitClient.mode = 'expanded';
     const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -755,6 +1206,7 @@ describe('dashboard startup', () => {
     await waitFor(() =>
       expect(document.body.textContent).toContain('Settings changed. Current revision: 2.')
     );
+    expect(document.querySelector('.settings-editor')).not.toBeNull();
   });
 
   it('shows server validation issues when an Admin save is invalid', async () => {
@@ -782,10 +1234,15 @@ describe('dashboard startup', () => {
     await import('./dashboard');
     await waitFor(() => expect(() => buttonByText('Save admin changes')).not.toThrow());
 
+    buttonByText('Add rule').click();
+    const ruleLabel = document.querySelector<HTMLInputElement>('[data-rule-field="label"]')!;
+    ruleLabel.value = 'Unsaved rule';
     buttonByText('Save admin changes').click();
     await waitFor(() =>
       expect(document.body.textContent).toContain('rules[0].id: must be unique')
     );
+    expect(document.querySelector('[data-rule-field="label"]')).toBe(ruleLabel);
+    expect(ruleLabel.value).toBe('Unsaved rule');
   });
 
   it('does not let a stale settings-save rejection replace History', async () => {
@@ -878,7 +1335,7 @@ describe('dashboard startup', () => {
     expect(document.querySelector('.content > .error')).toBeNull();
   });
 
-  it('saves Rules JSON using its imported revision and config', async () => {
+  it('saves Rules JSON using the revision loaded by Admin', async () => {
     devvitClient.mode = 'expanded';
     const importedConfig = {
       schemaVersion: 1,
@@ -894,7 +1351,7 @@ describe('dashboard startup', () => {
         return Promise.resolve(
           jsonResponse({
             status: 'saved',
-            config: { ...settingsResponse.config, ...importedConfig },
+            config: { ...settingsResponse.config, ...importedConfig, revision: 2 },
           })
         );
       }
@@ -917,12 +1374,53 @@ describe('dashboard startup', () => {
           ([url, init]) =>
             String(url) === '/api/settings' &&
             (init as RequestInit).method === 'POST' &&
-            JSON.parse(String((init as RequestInit).body)).revision === 7 &&
+            JSON.parse(String((init as RequestInit).body)).revision === 1 &&
+            JSON.parse(String((init as RequestInit).body)).config.revision === 1 &&
             JSON.parse(String((init as RequestInit).body)).config.rules[0].id ===
               'rule-7'
         )
       ).toBe(true)
     );
+  });
+
+  it('opens History for the user selected in Admin', async () => {
+    devvitClient.mode = 'expanded';
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === '/api/bootstrap') {
+        return jsonResponse(expandedBootstrap('settings'));
+      }
+      if (url.startsWith('/api/history')) {
+        return jsonResponse(historyResponse(false));
+      }
+      return jsonResponse({ ...settingsResponse, canManage: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await import('./dashboard');
+    await waitFor(() => buttonByText('Recalculate'));
+    const form = buttonByText('Recalculate').closest('form')!;
+    const input = form.querySelector<HTMLInputElement>('input')!;
+    const history = form.querySelector<HTMLButtonElement>(
+      'button[type="button"]'
+    )!;
+
+    history.click();
+    expect(form.textContent).toContain('User is required.');
+    input.value = ' id:t2_user ';
+    history.click();
+
+    await waitFor(() =>
+      expect(document.querySelector('.entry-list')).not.toBeNull()
+    );
+    expect(
+      fetchMock.mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.startsWith('/api/history'))
+    ).toEqual(['/api/history?offset=0&userKey=id%3At2_user']);
+    expect(
+      document.querySelector('.tab[aria-selected="true"]')?.textContent
+    ).toBe('History');
   });
 
   it('recalculates a user total from the Admin lookup form', async () => {
@@ -942,12 +1440,19 @@ describe('dashboard startup', () => {
     await import('./dashboard');
     await waitFor(() => expect(() => buttonByText('Recalculate')).not.toThrow());
 
+    buttonByText('Add rule').click();
+    const ruleLabel = document.querySelector<HTMLInputElement>('[data-rule-field="label"]')!;
+    ruleLabel.value = 'Unsaved rule';
+    buttonByText('Recalculate').click();
+    expect(document.body.textContent).toContain('User is required.');
+    expect(document.querySelector('[data-rule-field="label"]')).toBe(ruleLabel);
     document.querySelector<HTMLInputElement>('.settings-form input')!.value = 'id:t2_user';
     buttonByText('Recalculate').click();
 
     await waitFor(() =>
       expect(document.body.textContent).toContain('id:t2_user: active total 4.')
     );
+    expect(document.querySelector('[data-rule-field="label"]')).toBe(ruleLabel);
     expect(
       fetchMock.mock.calls.some(
         ([url, init]) =>
@@ -957,8 +1462,9 @@ describe('dashboard startup', () => {
     ).toBe(true);
   });
 
-  it('runs ledger cleanup from Admin maintenance', async () => {
+  it('keeps cleanup and audit results visible together without resetting the Admin draft', async () => {
     devvitClient.mode = 'expanded';
+    const audit = deferred<Response>();
     const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url === '/api/bootstrap') {
@@ -969,6 +1475,9 @@ describe('dashboard startup', () => {
           jsonResponse({ scanned: 5, deleted: 2, retentionDays: 90, maxEntries: 100 })
         );
       }
+      if (url === '/api/settings/audit') {
+        return audit.promise;
+      }
       return Promise.resolve(jsonResponse({ ...settingsResponse, canManage: true }));
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -976,13 +1485,23 @@ describe('dashboard startup', () => {
     await import('./dashboard');
     await waitFor(() => expect(() => buttonByText('Run cleanup')).not.toThrow());
 
+    const editor = document.querySelector<HTMLTextAreaElement>('.config-json-editor')!;
+    editor.value = 'Unsaved JSON draft';
+    buttonByText('Load audit').click();
     buttonByText('Run cleanup').click();
     await waitFor(() =>
       expect(document.body.textContent).toContain('Cleanup scanned 5, deleted 2.')
     );
+    audit.resolve(jsonResponse({ records: [] }));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain('No settings audit records.')
+    );
+    expect(document.body.textContent).toContain('Cleanup scanned 5, deleted 2.');
+    expect(document.querySelector('.config-json-editor')).toBe(editor);
+    expect(editor.value).toBe('Unsaved JSON draft');
   });
 
-  it('loads settings audit records into Admin maintenance', async () => {
+  it('loads settings audit records for read-only moderators', async () => {
     devvitClient.mode = 'expanded';
     const fetchMock = vi.fn((input: string | URL | Request) => {
       const url = String(input);
@@ -1004,12 +1523,14 @@ describe('dashboard startup', () => {
           })
         );
       }
-      return Promise.resolve(jsonResponse({ ...settingsResponse, canManage: true }));
+      return Promise.resolve(jsonResponse(settingsResponse));
     });
     vi.stubGlobal('fetch', fetchMock);
 
     await import('./dashboard');
     await waitFor(() => expect(() => buttonByText('Load audit')).not.toThrow());
+    expect(document.body.textContent).not.toContain('Run cleanup');
+    expect(document.querySelector('.settings-editor')).toBeNull();
 
     buttonByText('Load audit').click();
     await waitFor(() =>

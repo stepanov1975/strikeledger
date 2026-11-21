@@ -8,11 +8,7 @@ import {
   MAX_NATIVE_DECAY_INTERVAL_DAYS,
   MAX_NATIVE_TEMPLATE_BYTES,
 } from '../core/nativeSettings';
-
-type SettingsValidationRequest = {
-  value?: unknown;
-  isEditing?: boolean;
-};
+import { readJsonObject } from './requestBody';
 
 type SettingsValidationResponse =
   | { success: true }
@@ -78,28 +74,28 @@ const validateTemplate = (
 };
 
 settingsValidators.post('/validate-points', async (c) => {
-  const input = await c.req.json<SettingsValidationRequest>();
-  return c.json(validateInteger(input.value, 0, 100, 'Point value'));
+  const input = await readJsonObject(c.req);
+  return c.json(validateInteger(input?.value, 0, 100, 'Point value'));
 });
 
 settingsValidators.post('/validate-decay-amount', async (c) => {
-  const input = await c.req.json<SettingsValidationRequest>();
-  return c.json(validateInteger(input.value, 1, 100, 'Decay amount'));
+  const input = await readJsonObject(c.req);
+  return c.json(validateInteger(input?.value, 1, 100, 'Decay amount'));
 });
 
 settingsValidators.post('/validate-days', async (c) => {
-  const input = await c.req.json<SettingsValidationRequest>();
+  const input = await readJsonObject(c.req);
   return c.json(
-    validateInteger(input.value, 1, MAX_NATIVE_DECAY_INTERVAL_DAYS, 'Day value')
+    validateInteger(input?.value, 1, MAX_NATIVE_DECAY_INTERVAL_DAYS, 'Day value')
   );
 });
 
 settingsValidators.post('/validate-public-template', async (c) => {
-  const input = await c.req.json<SettingsValidationRequest>();
-  return c.json(validateTemplate(input.value, PUBLIC_PLACEHOLDERS));
+  const input = await readJsonObject(c.req);
+  return c.json(validateTemplate(input?.value, PUBLIC_PLACEHOLDERS));
 });
 
 settingsValidators.post('/validate-private-template', async (c) => {
-  const input = await c.req.json<SettingsValidationRequest>();
-  return c.json(validateTemplate(input.value, PRIVATE_PLACEHOLDERS));
+  const input = await readJsonObject(c.req);
+  return c.json(validateTemplate(input?.value, PRIVATE_PLACEHOLDERS));
 });

@@ -8,7 +8,7 @@ Generated from source analysis and docs/knowledge-graph/annotations.json.
 - document: 13
 - file: 4
 - invariant: 11
-- module: 56
+- module: 65
 - platformFact: 4
 - reviewPack: 2
 - route: 38
@@ -111,8 +111,8 @@ Generated from source analysis and docs/knowledge-graph/annotations.json.
 ### Dashboard Render Current Mode Only
 
 - Node: `invariant:dashboard-render-current-mode-only`
-- Description: Async inline preview and expanded bootstrap responses must confirm the initiating webview mode is still current before writing DOM.
-- Sources: `src/client/dashboard.ts`, `src/client/dashboardLaunch.ts`, `src/routes/api.ts`
+- Description: Async dashboard responses must check the current webview mode and, for Admin and History, the initiating view before updating the DOM.
+- Sources: `src/client/dashboard.ts`, `src/client/dashboardAdmin.ts`, `src/client/dashboardHistory.ts`, `src/client/dashboardLaunch.ts`, `src/routes/api.ts`
 - Tests: `src/client/dashboard.test.ts`, `src/client/dashboardLaunch.test.ts`
 - Docs: `docs/knowledge-graph/modules/client-dashboard.md`, `docs/knowledge-graph/workflows/dashboard.md`
 - Routes: `route:GET /api/bootstrap`, `route:GET /api/inline-profile-preview`
@@ -184,7 +184,7 @@ Generated from source analysis and docs/knowledge-graph/annotations.json.
 ### Settings Audit Readable By Moderators
 
 - Node: `invariant:settings-audit-readable-by-moderators`
-- Description: Settings audit history is read-only moderator dashboard context: ordinary moderators may read it, while rule imports, saves, cleanup, recalculation, and reversal remain gated on manage permissions.
+- Description: Ordinary moderators may read settings audit history. Rule imports, saves, cleanup, and recalculation require all permissions. Reversal requires posts or all permissions.
 - Tags: auth, settings-audit
 - Sources: `src/core/configRepository.ts`, `src/routes/api.ts`, `src/routes/permissions.ts`
 - Tests: `src/core/configRepository.test.ts`, `src/routes/api.test.ts`

@@ -1,4 +1,5 @@
 import type { LedgerRepository } from './ledgerRepository';
+import { logWarn } from './logging';
 
 export const DEFAULT_ACCOUNT_DELETION_CHECK_INTERVAL_HOURS = 24;
 export const DEFAULT_ACCOUNT_DELETION_MAX_USERS = 50;
@@ -11,6 +12,7 @@ const MAX_ACCOUNT_DELETION_MAX_USERS = 200;
 const MAX_ACCOUNT_DELETION_MAX_ENTRIES_PER_USER = 1_000;
 const MAX_ACCOUNT_DELETION_MAX_ENTRIES_PER_RUN = 2_000;
 const MAX_ACCOUNT_DELETION_MAX_RUNTIME_MS = 30_000;
+const ACCOUNT_DELETION_NOTICE_PAGE_SIZE = 5;
 
 export type AccountDeletionOptions = {
   checkIntervalHours: number;
@@ -39,10 +41,73 @@ export type AccountState =
 
 export type RunAccountDeletionCheckRequest = {
   ledgerRepository: LedgerRepository;
-  getAccountState: (userId: string) => Promise<AccountState>;
+  getAccountState: (
+    userId: string,
+    isTimeUp: () => boolean
+  ) => Promise<AccountState>;
   nowMs: number;
   payload?: Partial<AccountDeletionOptions>;
   getNowMs?: () => number;
+};
+
+type AccountDeletionLookup = {
+  hasProfile(userId: string): Promise<boolean>;
+  getNoticeParticipant(
+    noticeId: string
+  ): Promise<{ userId: string | null; isDeleted: boolean } | null>;
+};
+
+export const createAccountDeletionStateResolver = (
+  ledgerRepository: LedgerRepository,
+  lookup: AccountDeletionLookup
+): RunAccountDeletionCheckRequest['getAccountState'] => async (userId, isTimeUp) => {
+  if (await ledgerRepository.isAccountDeletionConfirmed(userId)) {
+    return 'deleted';
+  }
+  if (isTimeUp()) {
+    return 'unconfirmed_more';
+  }
+  if (await lookup.hasProfile(userId)) {
+    return 'existing';
+  }
+  if (isTimeUp()) {
+    return 'unconfirmed_more';
+  }
+
+  const page = await ledgerRepository.getAccountDeletionNoticePage(
+    userId,
+    ACCOUNT_DELETION_NOTICE_PAGE_SIZE
+  );
+  let nextCursor = page.nextOffset > 0 ? String(page.nextOffset) : null;
+  let lastCheckedNotice: string | undefined;
+  for (const noticeId of page.noticeIds) {
+    if (isTimeUp()) {
+      nextCursor = lastCheckedNotice
+        ? `${page.offset}:${lastCheckedNotice}`
+        : page.cursor;
+      break;
+    }
+    const participant = await lookup
+      .getNoticeParticipant(noticeId)
+      .catch(() => {
+        logWarn('scheduler.account_deletion_notice_unavailable');
+        return null;
+      });
+    lastCheckedNotice = noticeId;
+    if (participant?.isDeleted && participant.userId === userId) {
+      const confirmed =
+        await ledgerRepository.confirmTrackedAccountDeletion(userId);
+      return confirmed ? 'deleted' : 'unconfirmed';
+    }
+  }
+  if (nextCursor !== page.cursor) {
+    await ledgerRepository.updateAccountDeletionNoticeCursor(
+      userId,
+      page.cursor,
+      nextCursor
+    );
+  }
+  return nextCursor !== null ? 'unconfirmed_more' : 'unconfirmed';
 };
 
 const boundedInteger = (
@@ -102,7 +167,10 @@ export const runAccountDeletionCheck = async ({
 }: RunAccountDeletionCheckRequest): Promise<AccountDeletionRunResult> => {
   const options = normalizeAccountDeletionOptions(payload);
   const startedAtMs = getNowMs();
+  const isTimeUp = () => getNowMs() - startedAtMs >= options.maxRuntimeMs;
   const checkIntervalMs = options.checkIntervalHours * 60 * 60 * 1000;
+  const retrySoon = (userId: string) =>
+    ledgerRepository.markTrackedUserRetrySoon(userId, nowMs, checkIntervalMs);
   const userIds = await ledgerRepository.getTrackedUserIdsForAccountCheck(
     nowMs,
     options.maxUsers,
@@ -123,7 +191,7 @@ export const runAccountDeletionCheck = async ({
     if (remainingEntryBudget <= 0) {
       break;
     }
-    if (getNowMs() - startedAtMs >= options.maxRuntimeMs) {
+    if (isTimeUp()) {
       stoppedEarly = true;
       break;
     }
@@ -131,15 +199,21 @@ export const runAccountDeletionCheck = async ({
     checked += 1;
     let state: AccountState;
     try {
-      state = await getAccountState(userId);
+      state = await getAccountState(userId, isTimeUp);
     } catch {
       failedChecks += 1;
-      await ledgerRepository.markTrackedUserRetrySoon(
-        userId,
-        nowMs,
-        checkIntervalMs
-      );
+      await retrySoon(userId);
+      if (isTimeUp()) {
+        stoppedEarly = true;
+        break;
+      }
       continue;
+    }
+
+    if (isTimeUp()) {
+      await retrySoon(userId);
+      stoppedEarly = true;
+      break;
     }
 
     if (state !== 'deleted') {
@@ -156,35 +230,45 @@ export const runAccountDeletionCheck = async ({
         await ledgerRepository.cleanupTrackedUserTransientIdentity(
           userId,
           nowMs,
-          cleanupBudget
+          cleanupBudget,
+          isTimeUp
         );
       remainingEntryBudget -= cleanupResult.scanned;
       if (cleanupResult.remaining > 0) {
         if (
           state === 'unconfirmed_more' ||
-          cleanupResult.scanned >= cleanupBudget
+          cleanupResult.scanned >= cleanupBudget ||
+          isTimeUp()
         ) {
-          await ledgerRepository.markTrackedUserRetrySoon(
-            userId,
-            nowMs,
-            checkIntervalMs
-          );
+          await retrySoon(userId);
         } else {
           await ledgerRepository.markTrackedUserChecked(userId, nowMs);
         }
+      }
+      if (isTimeUp()) {
+        stoppedEarly = true;
+        break;
       }
       continue;
     }
 
     const deletionResult = await ledgerRepository.deleteUserLedgerByUserId(
       userId,
-      Math.min(options.maxEntriesPerUser, remainingEntryBudget)
+      Math.min(options.maxEntriesPerUser, remainingEntryBudget),
+      isTimeUp
     );
     remainingEntryBudget -= deletionResult.scanned;
     deletedEntries += deletionResult.deleted;
     remainingEntries += deletionResult.remaining;
     if (deletionResult.remaining === 0) {
       deletedUsers += 1;
+    }
+    if (isTimeUp()) {
+      if (deletionResult.remaining > 0) {
+        await retrySoon(userId);
+      }
+      stoppedEarly = true;
+      break;
     }
   }
 

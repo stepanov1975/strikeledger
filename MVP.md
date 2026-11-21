@@ -76,7 +76,7 @@ The rule dropdown shows enabled rules only, sorted by configured order.
 
 A blank public override uses the selected rule public template, then the global default public template. A submitted override is validated with the same public-template placeholder allowlist as configured public templates. It must reject private placeholders such as `{pointsAdded}` and `{activeTotal}`. The ledger stores whether an override was used.
 
-When opening an enforcement form, generate a `formNonce` server-side and store all trusted submit context in Redis at `form_nonce:{nonce}`. The nonce record contains `nonce`, `targetId`, `targetKind`, `subredditName`, author identity snapshot, action, moderator username, `createdAtMs`, `expiresAtMs`, `consumedAtMs`, and `entryId` once a submission succeeds.
+When opening an enforcement form, generate a `formNonce` server-side and store all trusted submit context in Redis at `form_nonce:{nonce}`. The nonce record contains `nonce`, `targetId`, `targetKind`, `subredditName`, author identity snapshot, action, displayed rule options with their labels and point values, moderator username, `createdAtMs`, `expiresAtMs`, `consumedAtMs`, and `entryId` once a submission succeeds. Before creating a new entry, require the moderator to reopen the form if the selected rule's displayed label or point value differs from the current settings or the nonce lacks that snapshot.
 
 Devvit Web forms do not provide a true hidden/read-only field in the installed MVP target version. The form may include the nonce as a normal string field with an internal label, or pass it as initial form data, but submitted target IDs, author IDs, usernames, action names, point values, and subreddit identity are never trusted. On submit, the server uses the Redis nonce record as the source of truth and ignores client-side changes to those values. If the submitted nonce is missing, expired, unknown, for another moderator, or for another subreddit, block before ledger creation.
 
@@ -137,6 +137,8 @@ If all required and enabled configured side effects succeed, the moderator toast
 Entries with a successful ledger write count toward active totals unless reversed, even if one or more side effects failed. Moderators can reverse partial entries the same way as fully successful entries. The MVP does not include an automatic retry worker.
 
 If the runtime exits after durable ledger creation but before final status is written, a `pending` entry may remain. History shows stale pending entries explicitly, and reversal is still allowed from expanded History. MVP does not auto-retry stale pending side effects.
+
+If Active Total cannot be read after the strike is recorded, the confirmation identifies the recorded strike and the unavailable total. Reddit side effects do not start, and History retains the pending entry.
 
 Public comments must not expose point totals or strike totals. Private user notices and native mod notes may include point totals and active totals.
 
@@ -282,6 +284,8 @@ The reversal confirmation UI includes:
 - Checkbox to add a native Reddit mod note, default on when mod notes are enabled.
 
 If delivery has yet to begin after the ledger reversal is saved, History offers `Finish reversal`. Only one request may claim delivery. After an interrupted delivery, History shows any effects left pending as `unconfirmed` once the request window passes.
+
+If Active Total cannot be read after a reversal is saved, the reversal remains recorded and delivery stays available to finish after scoring recovers.
 
 Expected result:
 
@@ -486,7 +490,7 @@ Default first-install rule set:
 
 ### Settings Audit
 
-Every Admin save writes an audit record to Redis at `settings_audit:{timestamp}:{moderatorUsername}`. The audit record includes moderator username, timestamp, changed top-level fields, and before/after admin config hashes.
+Every Admin save writes an audit record to Redis at `settings_audit:{timestamp}~{paddedRevision}:{moderatorUsername}`. The revision distinguishes saves that share the same timestamp. The audit record includes moderator username, timestamp, changed top-level fields, and before/after admin config hashes. Existing audit records using `settings_audit:{timestamp}:{moderatorUsername}` remain readable.
 
 Hashes are SHA-256 of canonical JSON, where canonical JSON means object keys sorted recursively. Snapshot records store full canonical before/after JSON only for the latest 20 saves. No rollback UI is required in MVP.
 
@@ -606,7 +610,7 @@ user:{userKey}:view_contexts
 user:{userKey}:post_score_summary
 user:{userKey}:post_rate
 digest:{yyyy-mm-dd}
-settings_audit:{timestamp}:{moderatorUsername}
+settings_audit:{timestamp}~{paddedRevision}:{moderatorUsername}
 form_nonce:{nonce}
 view_context:{token}
 dashboard_post_id
@@ -627,18 +631,22 @@ Ledger creation must write the durable entry, consumed nonce, duplicate claim, r
 - `duplicate:{targetId}:{action}:{ruleId}`
 - `retry:{targetId}:{action}:{ruleId}:{moderatorUsername}:{bucket}` for the current and previous retry buckets
 - `ledger_entry:{entryId}`
+- `config` for the revision used to validate the rule and build the entry
+- `target:{targetId}:deleted` for the selected target and any parent post
 
-The transaction validates the nonce, duplicate key, and retry key, then writes the pending ledger entry, user/target/post/subreddit indexes, `users:tracked`, consumed nonce, duplicate claim, and retry claim together. Reddit side effects run only after this transaction succeeds.
+The transaction validates the nonce, duplicate and retry claims, config revision, and target deletion markers. It then writes the pending ledger entry, user/target/post/subreddit indexes, `users:tracked`, consumed nonce, duplicate claim, and retry claim together. Reddit side effects run only after this transaction succeeds.
 
-The active-total cache is rebuildable and must not be the reason durable ledger creation fails after the entry and indexes are otherwise safe. Recalculate and overwrite `user:{userKey}:active_total` immediately after the ledger transaction succeeds and before private notices or mod notes are rendered. If cache update fails after the total was calculated, record the error in logs and continue with side effects using the calculated total.
+The active-total cache is rebuildable and must not be the reason durable ledger creation fails after the entry and indexes are otherwise safe. Recalculate and overwrite `user:{userKey}:active_total` immediately after the ledger transaction succeeds and before private notices or mod notes are rendered. Only store a cache for users with indexed ledger entries. If cache update fails after the total was calculated, record the error in logs and continue with side effects using the calculated total.
 
 Native Reddit mod notes are a secondary moderation trail, not the source of truth, because the app needs structured data for history, reversal, scoring, and settings audit.
 
-Account deletion cleanup is best effort and uses the existing hourly check over `users:tracked`. The check looks up each due `t2_*` account and, when the profile is unavailable, checks existing warning and reversal Modmail notices in bounded pages for explicit deletion of the same participant ID. It skips unreadable notices and saves the page offset so later runs can reach older notices. A missing profile can also indicate suspension. If deletion remains unconfirmed, including when private notices were disabled, the ledger and identifying data remain subject to normal retention. Both existing and unconfirmed accounts have expired form and view contexts removed. Confirmed deletions remove ledger entries, user identifiers, active totals, indexed form nonces and view contexts, and related claims and indexes. A confirmation marker allows bounded cleanup to resume across hourly runs and is removed when cleanup finishes.
+Account deletion cleanup is best effort and uses the existing hourly check over `users:tracked`. The check looks up each due `t2_*` account and, when the profile is unavailable, checks existing warning and reversal Modmail notices in bounded pages for explicit deletion of the same participant ID. It skips unreadable notices and saves its position so later runs can reach older notices. When the time budget expires, the current operation may finish and the next run resumes the remaining notice checks or deletions. A missing profile can also indicate suspension. If deletion remains unconfirmed, including when private notices were disabled, the ledger and identifying data remain subject to normal retention. Both existing and unconfirmed accounts have expired form and view contexts removed. Confirmed deletions remove ledger entries, user identifiers, active totals, indexed form nonces and view contexts, and related claims and indexes. A confirmation marker allows bounded cleanup to resume across hourly runs and is removed when cleanup finishes.
 
 The `onPostDelete` and `onCommentDelete` triggers clear stored `targetPermalink` values and set `targetDeletedAtMs` while preserving the moderation audit entry. Post deletion scrubs the post, including legacy rows in the target index, and the comments indexed under it. Direct target rows move to the scrubbed target index, which History also reads. Each trigger records the work before starting so the scheduled `targetDeleteScrub` task can continue an interrupted scrub. Keep these triggers or provide equivalent compliance coverage.
 
 Redis data is app-installation scoped. Cleanup deletes old reversed entries and old entries with no active points after the configured retention window; entries that still contribute active points are retained unless the account deletion check determines that the author account was deleted. Because bulk ledger export is not in MVP, launch documentation must warn moderators that uninstalling or reinstalling the app may remove or orphan ledger history unless Reddit provides a documented retention path.
+
+Cleanup preserves unreadable ledger rows for investigation and advances to readable rows in the same index. Confirmed-account cleanup saves its purge position in the confirmation marker and verifies ownership before deleting a row. Target scrubbing keeps unreadable rows indexed and saves which source index and rank to resume.
 
 ## Permissions
 

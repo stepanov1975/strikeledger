@@ -3,9 +3,7 @@ import {
   DASHBOARD_ENTRYPOINT,
   EXPANDED_DASHBOARD_VIEWS,
   formatInlineRemovalSummary,
-  getDashboardModeContent,
   resolveDashboardLaunch,
-  shouldRefreshDashboardBootstrap,
   shouldKeepDashboardContext,
 } from './dashboardLaunch';
 
@@ -95,42 +93,6 @@ describe('resolveDashboardLaunch', () => {
 
   it('keeps expanded dashboard tabs to history and admin settings', () => {
     expect(EXPANDED_DASHBOARD_VIEWS).toEqual(['history', 'settings']);
-  });
-
-  it('maps webview modes to launcher or dashboard content', () => {
-    expect(getDashboardModeContent('expanded')).toBe('dashboard');
-    expect(getDashboardModeContent('inline')).toBe('launcher');
-  });
-
-  it('refreshes bootstrap only when entering expanded mode or missing bootstrap', () => {
-    expect(
-      shouldRefreshDashboardBootstrap({
-        mode: 'expanded',
-        previousMode: 'inline',
-        hasBootstrap: false,
-      })
-    ).toBe(true);
-    expect(
-      shouldRefreshDashboardBootstrap({
-        mode: 'expanded',
-        previousMode: 'expanded',
-        hasBootstrap: true,
-      })
-    ).toBe(false);
-    expect(
-      shouldRefreshDashboardBootstrap({
-        mode: 'expanded',
-        previousMode: 'expanded',
-        hasBootstrap: false,
-      })
-    ).toBe(true);
-    expect(
-      shouldRefreshDashboardBootstrap({
-        mode: 'inline',
-        previousMode: 'expanded',
-        hasBootstrap: true,
-      })
-    ).toBe(false);
   });
 
   it('keeps inline removal summaries bounded', () => {

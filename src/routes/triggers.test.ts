@@ -233,6 +233,26 @@ afterEach(() => {
 });
 
 describe('trigger routes', () => {
+  it.each([
+    ['/on-app-install', 'null'],
+    ['/on-post-delete', '{'],
+    ['/on-post-delete', '{"postId":7}'],
+    ['/on-comment-delete', 'null'],
+    ['/on-comment-delete', '{"commentId":[]}'],
+  ])('ignores an invalid event body on %s', async (route, body) => {
+    const { redis, triggers } = await loadTriggers();
+
+    const response = await triggers.request(route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ status: 'success' });
+    expect(redis.values.size).toBe(0);
+  });
+
   it('keeps event trigger placeholders as no-ops until functionality exists', async () => {
     const nowMs = Date.UTC(2026, 0, 31);
     vi.useFakeTimers();
@@ -323,7 +343,7 @@ describe('trigger routes', () => {
       {
         key: 'target:t3_post:entries',
         start: 0,
-        stop: 199,
+        stop: 197,
         options: { by: 'rank' },
       },
       {

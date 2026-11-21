@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T13:40:06.039Z",
+  "generatedAt": "2026-11-21T19:19:30.418Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -242,7 +242,8 @@
         "Frontend And Routes",
         "History View",
         "Inline Profile Preview",
-        "Limited User View"
+        "Limited User View",
+        "Native Settings And Admin UI"
       ]
     },
     {
@@ -290,6 +291,7 @@
         "Native Mod Note Template",
         "Private User Notice Template",
         "Public Comment Template",
+        "Reversal",
         "Side Effects And Partial Failure",
         "Side-Effect Statuses"
       ]
@@ -450,9 +452,11 @@
       "id": "invariant:dashboard-render-current-mode-only",
       "kind": "invariant",
       "title": "Dashboard Render Current Mode Only",
-      "description": "Async inline preview and expanded bootstrap responses must confirm the initiating webview mode is still current before writing DOM.",
+      "description": "Async dashboard responses must check the current webview mode and, for Admin and History, the initiating view before updating the DOM.",
       "sourceFiles": [
         "src/client/dashboard.ts",
+        "src/client/dashboardAdmin.ts",
+        "src/client/dashboardHistory.ts",
         "src/client/dashboardLaunch.ts",
         "src/routes/api.ts"
       ],
@@ -701,7 +705,7 @@
       "id": "invariant:settings-audit-readable-by-moderators",
       "kind": "invariant",
       "title": "Settings Audit Readable By Moderators",
-      "description": "Settings audit history is read-only moderator dashboard context: ordinary moderators may read it, while rule imports, saves, cleanup, recalculation, and reversal remain gated on manage permissions.",
+      "description": "Ordinary moderators may read settings audit history. Rule imports, saves, cleanup, and recalculation require all permissions. Reversal requires posts or all permissions.",
       "sourceFiles": [
         "src/core/configRepository.ts",
         "src/routes/api.ts",
@@ -1449,14 +1453,75 @@
       "layer": "client",
       "exports": [],
       "imports": [
-        "src/client/compactEntryRows.ts",
+        "src/client/dashboardAdmin.ts",
+        "src/client/dashboardDom.ts",
+        "src/client/dashboardHistory.ts",
         "src/client/dashboardLaunch.ts",
-        "src/core/config.ts",
-        "src/core/domain.ts"
+        "src/client/dashboardRequests.ts"
       ],
       "tests": [
         "src/client/dashboard.test.ts"
       ],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md",
+        "docs/knowledge-graph/workflows/dashboard.md"
+      ]
+    },
+    {
+      "id": "src/client/dashboardAdmin.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [
+        "loadDashboardAdmin"
+      ],
+      "imports": [
+        "src/client/dashboardDom.ts",
+        "src/client/dashboardRequests.ts",
+        "src/client/ruleImport.ts",
+        "src/core/domain.ts"
+      ],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md",
+        "docs/knowledge-graph/workflows/dashboard.md"
+      ]
+    },
+    {
+      "id": "src/client/dashboardDom.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [
+        "create",
+        "formatCompactDate",
+        "formatDate",
+        "formatTargetUser",
+        "renderMetrics",
+        "renderToolbar",
+        "settingsSection",
+        "titleCase"
+      ],
+      "imports": [
+        "src/client/dashboardRequests.ts"
+      ],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md"
+      ]
+    },
+    {
+      "id": "src/client/dashboardHistory.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [
+        "HistorySelection",
+        "loadDashboardHistory"
+      ],
+      "imports": [
+        "src/client/compactEntryRows.ts",
+        "src/client/dashboardDom.ts",
+        "src/client/dashboardRequests.ts"
+      ],
+      "tests": [],
       "curatedDocs": [
         "docs/knowledge-graph/modules/client-dashboard.md",
         "docs/knowledge-graph/workflows/dashboard.md"
@@ -1484,18 +1549,14 @@
       "exports": [
         "BootstrapResponse",
         "DASHBOARD_ENTRYPOINT",
-        "DashboardBootstrapRefreshState",
         "DashboardLaunch",
-        "DashboardModeContent",
         "DashboardView",
         "DashboardWebViewMode",
         "EXPANDED_DASHBOARD_VIEWS",
         "ExpandedDashboardView",
         "formatInlineRemovalSummary",
-        "getDashboardModeContent",
         "resolveDashboardLaunch",
-        "shouldKeepDashboardContext",
-        "shouldRefreshDashboardBootstrap"
+        "shouldKeepDashboardContext"
       ],
       "imports": [],
       "tests": [
@@ -1507,6 +1568,21 @@
       ]
     },
     {
+      "id": "src/client/dashboardRequests.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [
+        "DashboardUserLookup",
+        "ViewContext",
+        "fetchJson"
+      ],
+      "imports": [],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md"
+      ]
+    },
+    {
       "id": "src/client/devvit-client.d.ts",
       "kind": "module",
       "layer": "client",
@@ -1514,6 +1590,41 @@
       "imports": [],
       "tests": [],
       "curatedDocs": []
+    },
+    {
+      "id": "src/client/ruleImport.test.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [],
+      "imports": [
+        "src/client/ruleImport.ts",
+        "src/core/domain.ts"
+      ],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md"
+      ]
+    },
+    {
+      "id": "src/client/ruleImport.ts",
+      "kind": "module",
+      "layer": "client",
+      "exports": [
+        "ImportedRedditRule",
+        "RuleImportMode",
+        "mergeImportedRules",
+        "nextAvailableRuleId"
+      ],
+      "imports": [
+        "src/core/config.ts",
+        "src/core/domain.ts"
+      ],
+      "tests": [
+        "src/client/ruleImport.test.ts"
+      ],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/client-dashboard.md"
+      ]
     },
     {
       "id": "src/client/vite-env.d.ts",
@@ -1556,11 +1667,13 @@
         "DEFAULT_ACCOUNT_DELETION_MAX_RUNTIME_MS",
         "DEFAULT_ACCOUNT_DELETION_MAX_USERS",
         "RunAccountDeletionCheckRequest",
+        "createAccountDeletionStateResolver",
         "normalizeAccountDeletionOptions",
         "runAccountDeletionCheck"
       ],
       "imports": [
-        "src/core/ledgerRepository.ts"
+        "src/core/ledgerRepository.ts",
+        "src/core/logging.ts"
       ],
       "tests": [
         "src/core/accountDeletion.test.ts"
@@ -1662,6 +1775,7 @@
         "SettingsAuditRecord",
         "SettingsAuditSnapshotRecord",
         "canonicalJson",
+        "configKey",
         "sha256Hex"
       ],
       "imports": [
@@ -1807,6 +1921,7 @@
         "buildInitialSideEffects",
         "buildLedgerEntry",
         "createFormNonceRecordTimes",
+        "enforcementRuleOptionLabel",
         "findEnabledRule",
         "getEnabledRules",
         "normalizeSelectValue"
@@ -1948,6 +2063,7 @@
       "exports": [],
       "imports": [
         "src/core/config.ts",
+        "src/core/configRepository.ts",
         "src/core/dashboard.ts",
         "src/core/domain.ts",
         "src/core/idempotency.ts",
@@ -1992,6 +2108,8 @@
         "isEnforcementInProgress"
       ],
       "imports": [
+        "src/core/config.ts",
+        "src/core/configRepository.ts",
         "src/core/domain.ts",
         "src/core/idempotency.ts",
         "src/core/logging.ts",
@@ -2071,6 +2189,26 @@
       ]
     },
     {
+      "id": "src/core/reversal.ts",
+      "kind": "module",
+      "layer": "core",
+      "exports": [
+        "runReversal"
+      ],
+      "imports": [
+        "src/core/configRepository.ts",
+        "src/core/domain.ts",
+        "src/core/ledgerRepository.ts",
+        "src/core/logging.ts",
+        "src/core/sideEffects.ts"
+      ],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/core-side-effects.md",
+        "docs/knowledge-graph/workflows/dashboard.md"
+      ]
+    },
+    {
       "id": "src/core/scoring.test.ts",
       "kind": "module",
       "layer": "core",
@@ -2136,7 +2274,8 @@
         "SideEffectRedditClient",
         "SideEffectTarget",
         "executeReversalSideEffects",
-        "executeSideEffects"
+        "executeSideEffects",
+        "persistFinalSideEffects"
       ],
       "imports": [
         "src/core/domain.ts",
@@ -2246,6 +2385,7 @@
         "docs/knowledge-graph/hotspots/api-routes.md",
         "docs/knowledge-graph/hotspots/ledgerRepository.md",
         "docs/knowledge-graph/modules/client-dashboard.md",
+        "docs/knowledge-graph/modules/core-side-effects.md",
         "docs/knowledge-graph/modules/routes.md",
         "docs/knowledge-graph/workflows/dashboard.md",
         "docs/knowledge-graph/workflows/settings.md"
@@ -2268,9 +2408,11 @@
         "src/core/ledgerCleanup.ts",
         "src/core/ledgerRepository.ts",
         "src/core/logging.ts",
+        "src/core/reversal.ts",
         "src/core/scoring.ts",
-        "src/core/sideEffects.ts",
-        "src/routes/permissions.ts"
+        "src/routes/permissions.ts",
+        "src/routes/requestBody.ts",
+        "src/routes/subredditContext.ts"
       ],
       "tests": [
         "src/routes/api.test.ts"
@@ -2289,6 +2431,8 @@
       "exports": [],
       "imports": [
         "src/core/config.ts",
+        "src/core/configRepository.ts",
+        "src/core/enforcement.ts",
         "src/core/ledgerRepository.ts",
         "src/core/redisStore.ts",
         "src/routes/enforcementSubmit.ts"
@@ -2361,7 +2505,9 @@
         "src/core/configRepository.ts",
         "src/core/devvitRedisStore.ts",
         "src/core/ledgerRepository.ts",
-        "src/routes/enforcementSubmit.ts"
+        "src/routes/enforcementSubmit.ts",
+        "src/routes/requestBody.ts",
+        "src/routes/subredditContext.ts"
       ],
       "tests": [
         "src/routes/forms.test.ts"
@@ -2404,7 +2550,9 @@
         "src/core/identity.ts",
         "src/core/ledgerRepository.ts",
         "src/core/logging.ts",
-        "src/routes/permissions.ts"
+        "src/routes/permissions.ts",
+        "src/routes/requestBody.ts",
+        "src/routes/subredditContext.ts"
       ],
       "tests": [
         "src/routes/menu.test.ts"
@@ -2435,6 +2583,19 @@
       ]
     },
     {
+      "id": "src/routes/requestBody.ts",
+      "kind": "module",
+      "layer": "routes",
+      "exports": [
+        "readJsonObject"
+      ],
+      "imports": [],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/routes.md"
+      ]
+    },
+    {
       "id": "src/routes/scheduler.test.ts",
       "kind": "module",
       "layer": "routes",
@@ -2462,7 +2623,7 @@
         "src/core/ledgerCleanup.ts",
         "src/core/ledgerRepository.ts",
         "src/core/logging.ts",
-        "src/core/userIdentityIndexes.ts"
+        "src/routes/subredditContext.ts"
       ],
       "tests": [
         "src/routes/scheduler.test.ts"
@@ -2497,7 +2658,8 @@
       ],
       "imports": [
         "src/core/nativeSettings.ts",
-        "src/core/templates.ts"
+        "src/core/templates.ts",
+        "src/routes/requestBody.ts"
       ],
       "tests": [
         "src/routes/settingsValidators.test.ts"
@@ -2506,6 +2668,19 @@
         "docs/knowledge-graph/modules/core-config.md",
         "docs/knowledge-graph/modules/routes.md",
         "docs/knowledge-graph/workflows/settings.md"
+      ]
+    },
+    {
+      "id": "src/routes/subredditContext.ts",
+      "kind": "module",
+      "layer": "routes",
+      "exports": [
+        "getCurrentSubredditName"
+      ],
+      "imports": [],
+      "tests": [],
+      "curatedDocs": [
+        "docs/knowledge-graph/modules/routes.md"
       ]
     },
     {
@@ -2531,8 +2706,10 @@
       ],
       "imports": [
         "src/core/devvitRedisStore.ts",
+        "src/core/domain.ts",
         "src/core/ledgerRepository.ts",
-        "src/core/logging.ts"
+        "src/core/logging.ts",
+        "src/routes/requestBody.ts"
       ],
       "tests": [
         "src/routes/triggers.test.ts"
@@ -3326,12 +3503,42 @@
     },
     {
       "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/dashboardAdmin.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/dashboardDom.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/dashboardHistory.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
       "to": "src/client/dashboardLaunch.test.ts",
       "kind": "documents"
     },
     {
       "from": "docs/knowledge-graph/modules/client-dashboard.md",
       "to": "src/client/dashboardLaunch.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/dashboardRequests.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/ruleImport.test.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/client-dashboard.md",
+      "to": "src/client/ruleImport.ts",
       "kind": "documents"
     },
     {
@@ -3486,6 +3693,11 @@
     },
     {
       "from": "docs/knowledge-graph/modules/core-side-effects.md",
+      "to": "src/core/reversal.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/core-side-effects.md",
       "to": "src/core/sideEffects.test.ts",
       "kind": "documents"
     },
@@ -3502,6 +3714,11 @@
     {
       "from": "docs/knowledge-graph/modules/core-side-effects.md",
       "to": "src/core/templates.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/core-side-effects.md",
+      "to": "src/routes/api.test.ts",
       "kind": "documents"
     },
     {
@@ -3556,6 +3773,11 @@
     },
     {
       "from": "docs/knowledge-graph/modules/routes.md",
+      "to": "src/routes/requestBody.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/routes.md",
       "to": "src/routes/scheduler.test.ts",
       "kind": "documents"
     },
@@ -3572,6 +3794,11 @@
     {
       "from": "docs/knowledge-graph/modules/routes.md",
       "to": "src/routes/settingsValidators.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/modules/routes.md",
+      "to": "src/routes/subredditContext.ts",
       "kind": "documents"
     },
     {
@@ -3661,6 +3888,16 @@
     },
     {
       "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/client/dashboardAdmin.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/client/dashboardHistory.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
       "to": "src/client/dashboardLaunch.test.ts",
       "kind": "documents"
     },
@@ -3687,6 +3924,11 @@
     {
       "from": "docs/knowledge-graph/workflows/dashboard.md",
       "to": "src/core/ledgerRepository.ts",
+      "kind": "documents"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/core/reversal.ts",
       "kind": "documents"
     },
     {
@@ -3907,6 +4149,16 @@
     {
       "from": "invariant:dashboard-render-current-mode-only",
       "to": "src/client/dashboard.ts",
+      "kind": "guards"
+    },
+    {
+      "from": "invariant:dashboard-render-current-mode-only",
+      "to": "src/client/dashboardAdmin.ts",
+      "kind": "guards"
+    },
+    {
+      "from": "invariant:dashboard-render-current-mode-only",
+      "to": "src/client/dashboardHistory.ts",
       "kind": "guards"
     },
     {
@@ -4336,7 +4588,17 @@
     },
     {
       "from": "src/client/dashboard.ts",
-      "to": "src/client/compactEntryRows.ts",
+      "to": "src/client/dashboardAdmin.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboard.ts",
+      "to": "src/client/dashboardDom.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboard.ts",
+      "to": "src/client/dashboardHistory.ts",
       "kind": "imports"
     },
     {
@@ -4346,17 +4608,72 @@
     },
     {
       "from": "src/client/dashboard.ts",
-      "to": "src/core/config.ts",
+      "to": "src/client/dashboardRequests.ts",
       "kind": "imports"
     },
     {
-      "from": "src/client/dashboard.ts",
+      "from": "src/client/dashboardAdmin.ts",
+      "to": "src/client/dashboardDom.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardAdmin.ts",
+      "to": "src/client/dashboardRequests.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardAdmin.ts",
+      "to": "src/client/ruleImport.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardAdmin.ts",
       "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardDom.ts",
+      "to": "src/client/dashboardRequests.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardHistory.ts",
+      "to": "src/client/compactEntryRows.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardHistory.ts",
+      "to": "src/client/dashboardDom.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardHistory.ts",
+      "to": "src/client/dashboardRequests.ts",
       "kind": "imports"
     },
     {
       "from": "src/client/dashboardLaunch.test.ts",
       "to": "src/client/dashboardLaunch.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/ruleImport.test.ts",
+      "to": "src/client/ruleImport.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/ruleImport.test.ts",
+      "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/ruleImport.ts",
+      "to": "src/core/config.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/ruleImport.ts",
+      "to": "src/core/domain.ts",
       "kind": "imports"
     },
     {
@@ -4382,6 +4699,11 @@
     {
       "from": "src/core/accountDeletion.ts",
       "to": "src/core/ledgerRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/accountDeletion.ts",
+      "to": "src/core/logging.ts",
       "kind": "imports"
     },
     {
@@ -4566,6 +4888,11 @@
     },
     {
       "from": "src/core/ledgerRepository.test.ts",
+      "to": "src/core/configRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerRepository.test.ts",
       "to": "src/core/dashboard.ts",
       "kind": "imports"
     },
@@ -4592,6 +4919,16 @@
     {
       "from": "src/core/ledgerRepository.test.ts",
       "to": "src/core/scoring.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerRepository.ts",
+      "to": "src/core/config.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerRepository.ts",
+      "to": "src/core/configRepository.ts",
       "kind": "imports"
     },
     {
@@ -4637,6 +4974,31 @@
     {
       "from": "src/core/nativeSettings.ts",
       "to": "src/core/templates.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/reversal.ts",
+      "to": "src/core/configRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/reversal.ts",
+      "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/reversal.ts",
+      "to": "src/core/ledgerRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/reversal.ts",
+      "to": "src/core/logging.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/reversal.ts",
+      "to": "src/core/sideEffects.ts",
       "kind": "imports"
     },
     {
@@ -4781,12 +5143,12 @@
     },
     {
       "from": "src/routes/api.ts",
-      "to": "src/core/scoring.ts",
+      "to": "src/core/reversal.ts",
       "kind": "imports"
     },
     {
       "from": "src/routes/api.ts",
-      "to": "src/core/sideEffects.ts",
+      "to": "src/core/scoring.ts",
       "kind": "imports"
     },
     {
@@ -4795,8 +5157,28 @@
       "kind": "imports"
     },
     {
+      "from": "src/routes/api.ts",
+      "to": "src/routes/requestBody.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/api.ts",
+      "to": "src/routes/subredditContext.ts",
+      "kind": "imports"
+    },
+    {
       "from": "src/routes/enforcementSubmit.test.ts",
       "to": "src/core/config.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/enforcementSubmit.test.ts",
+      "to": "src/core/configRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/enforcementSubmit.test.ts",
+      "to": "src/core/enforcement.ts",
       "kind": "imports"
     },
     {
@@ -4885,6 +5267,16 @@
       "kind": "imports"
     },
     {
+      "from": "src/routes/forms.ts",
+      "to": "src/routes/requestBody.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/forms.ts",
+      "to": "src/routes/subredditContext.ts",
+      "kind": "imports"
+    },
+    {
       "from": "src/routes/menu.test.ts",
       "to": "src/core/config.ts",
       "kind": "imports"
@@ -4940,6 +5332,16 @@
       "kind": "imports"
     },
     {
+      "from": "src/routes/menu.ts",
+      "to": "src/routes/requestBody.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/menu.ts",
+      "to": "src/routes/subredditContext.ts",
+      "kind": "imports"
+    },
+    {
       "from": "src/routes/permissions.ts",
       "to": "src/core/logging.ts",
       "kind": "imports"
@@ -4981,7 +5383,7 @@
     },
     {
       "from": "src/routes/scheduler.ts",
-      "to": "src/core/userIdentityIndexes.ts",
+      "to": "src/routes/subredditContext.ts",
       "kind": "imports"
     },
     {
@@ -5005,6 +5407,11 @@
       "kind": "imports"
     },
     {
+      "from": "src/routes/settingsValidators.ts",
+      "to": "src/routes/requestBody.ts",
+      "kind": "imports"
+    },
+    {
       "from": "src/routes/triggers.test.ts",
       "to": "src/core/domain.ts",
       "kind": "imports"
@@ -5016,12 +5423,22 @@
     },
     {
       "from": "src/routes/triggers.ts",
+      "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/triggers.ts",
       "to": "src/core/ledgerRepository.ts",
       "kind": "imports"
     },
     {
       "from": "src/routes/triggers.ts",
       "to": "src/core/logging.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/triggers.ts",
+      "to": "src/routes/requestBody.ts",
       "kind": "imports"
     },
     {
@@ -5590,6 +6007,11 @@
       "kind": "tests"
     },
     {
+      "from": "src/client/ruleImport.ts",
+      "to": "src/client/ruleImport.test.ts",
+      "kind": "tests"
+    },
+    {
       "from": "src/core/accountDeletion.ts",
       "to": "src/core/accountDeletion.test.ts",
       "kind": "tests"
@@ -5731,6 +6153,16 @@
     },
     {
       "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/client/dashboardAdmin.ts",
+      "kind": "workflowTouches"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/client/dashboardHistory.ts",
+      "kind": "workflowTouches"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
       "to": "src/client/dashboardLaunch.ts",
       "kind": "workflowTouches"
     },
@@ -5742,6 +6174,11 @@
     {
       "from": "docs/knowledge-graph/workflows/dashboard.md",
       "to": "src/core/ledgerRepository.ts",
+      "kind": "workflowTouches"
+    },
+    {
+      "from": "docs/knowledge-graph/workflows/dashboard.md",
+      "to": "src/core/reversal.ts",
       "kind": "workflowTouches"
     },
     {

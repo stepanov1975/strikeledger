@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Comment, Post } from '@devvit/web/server';
 import { DEFAULT_CONFIG } from '../core/config';
+import { ConfigRepository } from '../core/configRepository';
+import { enforcementRuleOptionLabel } from '../core/enforcement';
 import {
   LedgerRepository,
   type FormNonceRecord,
@@ -88,6 +90,10 @@ const buildNonce = (
   authorId: overrides.authorId ?? 't2_user',
   authorName: overrides.authorName ?? 'target-user',
   action: overrides.action ?? 'warn_remove',
+  ruleOptions: DEFAULT_CONFIG.rules.map((rule) => ({
+    value: rule.id,
+    label: enforcementRuleOptionLabel(DEFAULT_CONFIG, rule, overrides.action ?? 'warn_remove'),
+  })),
   moderatorUsername: overrides.moderatorUsername ?? 'mod-a',
   createdAtMs: overrides.createdAtMs ?? nowMs,
   expiresAtMs: overrides.expiresAtMs ?? nowMs + 10 * 60 * 1000,
@@ -149,6 +155,7 @@ const createHarness = (
       repository,
       configRepository: { getConfig: vi.fn(async () => DEFAULT_CONFIG) },
       reddit,
+      getCurrentSubredditName: vi.fn(async () => 'testsub'),
       nowMs: () => nowMs,
       createEntryId: () => 'entry-1',
     },
@@ -156,6 +163,54 @@ const createHarness = (
 };
 
 describe('handleEnforcementSubmit', () => {
+  it('does not resolve installation scope for incomplete or expired submissions', async () => {
+    const harness = createHarness();
+    await expect(
+      handleEnforcementSubmit({}, harness.dependencies)
+    ).resolves.toEqual({
+      showToast: 'StrikeLedger form is missing required fields.',
+    });
+    await expect(
+      handleEnforcementSubmit(
+        { formNonce: 'unknown', ruleId: 'rule-general' },
+        harness.dependencies
+      )
+    ).resolves.toEqual({
+      showToast: 'StrikeLedger form expired. Reopen the action.',
+    });
+    expect(harness.dependencies.getCurrentSubredditName).not.toHaveBeenCalled();
+  });
+
+  it('rejects a legacy nonce from another subreddit before permission or ledger work', async () => {
+    const post = buildPost(buildPublicComment(), { subredditName: 'othersub' });
+    const harness = createHarness({ post });
+    const nonce = buildNonce({ subredditName: 'othersub' });
+    await harness.repository.saveFormNonce(nonce);
+    const resolveSubmission = vi.spyOn(
+      harness.repository,
+      'resolveExistingLedgerSubmission'
+    );
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: nonce.nonce, ruleId: 'rule-general' },
+      harness.dependencies
+    );
+
+    expect(response.showToast).toContain('Reopen the action');
+    expect(harness.dependencies.getCurrentSubredditName).toHaveBeenCalledOnce();
+    expect(harness.reddit.getCurrentUser).not.toHaveBeenCalled();
+    expect(resolveSubmission).not.toHaveBeenCalled();
+    expect(harness.reddit.getPostById).not.toHaveBeenCalled();
+    expect(harness.dependencies.configRepository.getConfig).not.toHaveBeenCalled();
+    expect(post.addComment).not.toHaveBeenCalled();
+    expect(post.remove).not.toHaveBeenCalled();
+    expect(harness.store.transactionWatchKeys).toHaveLength(1);
+    await expect(harness.repository.getFormNonce(nonce.nonce)).resolves.toEqual(
+      nonce
+    );
+    await expect(harness.repository.getLedgerEntry('entry-1')).resolves.toBeNull();
+  });
+
   it('blocks reversal while the original warning is still performing Reddit actions', async () => {
     const harness = createHarness();
     await harness.repository.saveFormNonce(buildNonce());
@@ -248,6 +303,107 @@ describe('handleEnforcementSubmit', () => {
     }
   );
 
+  it('asks the moderator to reopen when the displayed points have changed', async () => {
+    const harness = createHarness();
+    const nonce = buildNonce({ action: 'warn' });
+    await harness.repository.saveFormNonce(nonce);
+    harness.dependencies.configRepository.getConfig.mockResolvedValue({
+      ...DEFAULT_CONFIG,
+      actionPoints: { ...DEFAULT_CONFIG.actionPoints, warn: 7 },
+    });
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: nonce.nonce, ruleId: 'rule-general' },
+      harness.dependencies
+    );
+
+    expect(response.showToast).toContain('Reopen the action');
+    await expect(harness.repository.getLedgerEntry('entry-1')).resolves.toBeNull();
+    expect(harness.post.addComment).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the displayed rule against config saved during the target refetch', async () => {
+    const harness = createHarness();
+    const nonce = buildNonce();
+    await harness.repository.saveFormNonce(nonce);
+    const getConfig = harness.dependencies.configRepository.getConfig;
+    vi.mocked(harness.reddit.getPostById).mockImplementationOnce(async () => {
+      getConfig.mockResolvedValue({
+        ...DEFAULT_CONFIG,
+        rules: DEFAULT_CONFIG.rules.map((rule) => ({
+          ...rule,
+          label: 'Updated rule label',
+        })),
+      });
+      return harness.post;
+    });
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: nonce.nonce, ruleId: 'rule-general' },
+      harness.dependencies
+    );
+
+    expect(response.showToast).toContain('Reopen the action');
+    expect(getConfig).toHaveBeenCalledTimes(1);
+    expect(harness.reddit.getPostById).toHaveBeenCalledTimes(1);
+    await expect(harness.repository.getLedgerEntry('entry-1')).resolves.toBeNull();
+    await expect(harness.repository.getFormNonce(nonce.nonce)).resolves.toEqual(
+      nonce
+    );
+    expect(harness.post.addComment).not.toHaveBeenCalled();
+    expect(harness.post.remove).not.toHaveBeenCalled();
+  });
+
+  it('requires reopening if Admin saves settings just before ledger creation', async () => {
+    const harness = createHarness();
+    const configRepository = new ConfigRepository(harness.store);
+    harness.dependencies.configRepository.getConfig.mockImplementation(() =>
+      configRepository.getConfig()
+    );
+    const nonce = buildNonce();
+    await harness.repository.saveFormNonce(nonce);
+    const createEntry = harness.repository.createLedgerEntry.bind(
+      harness.repository
+    );
+    vi.spyOn(harness.repository, 'createLedgerEntry').mockImplementationOnce(
+      async (request) => {
+        await expect(
+          configRepository.saveConfig({
+            expectedRevision: request.config.revision,
+            nextConfig: {
+              ...request.config,
+              rules: request.config.rules.map((rule) => ({
+                ...rule,
+                label: 'Updated rule label',
+              })),
+            },
+            moderatorUsername: 'mod-b',
+            timestampMs: nowMs,
+          })
+        ).resolves.toMatchObject({
+          status: 'saved',
+          config: { revision: request.config.revision + 1 },
+        });
+        return createEntry(request);
+      }
+    );
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: nonce.nonce, ruleId: 'rule-general' },
+      harness.dependencies
+    );
+
+    expect(response.showToast).toContain('Reopen the action');
+    await expect(harness.repository.getLedgerEntry('entry-1')).resolves.toBeNull();
+    await expect(harness.repository.getFormNonce(nonce.nonce)).resolves.toEqual(
+      nonce
+    );
+    expect(harness.post.addComment).not.toHaveBeenCalled();
+    expect(harness.post.remove).not.toHaveBeenCalled();
+    expect(harness.reddit.addModNote).not.toHaveBeenCalled();
+    expect(harness.reddit.modMail.createConversation).not.toHaveBeenCalled();
+  });
+
   it('creates one ledger entry and applies side effects to the nonce target', async () => {
     const harness = createHarness();
     const updateLedgerEntrySideEffects = vi.spyOn(
@@ -295,6 +451,77 @@ describe('handleEnforcementSubmit', () => {
       modNoteId: 'mod-note-1',
       userNoticeId: 'modmail-1',
     });
+  });
+
+  it('reports a recorded strike when scoring cannot read the committed entry', async () => {
+    const harness = createHarness();
+    await harness.repository.saveFormNonce(buildNonce());
+    const mGet = harness.store.mGet.bind(harness.store);
+    vi.spyOn(harness.store, 'mGet').mockImplementation(async (keys) => {
+      if (keys.includes('ledger_entry:entry-1')) {
+        throw new Error('Active total is unavailable.');
+      }
+      return mGet(keys);
+    });
+
+    const form = { formNonce: 'nonce-1', ruleId: 'rule-general' };
+    const response = await handleEnforcementSubmit(form, harness.dependencies);
+    expect(response.showToast).toContain('Strike recorded');
+    expect(response.showToast).toContain('Active total is unavailable');
+    await expect(
+      harness.repository.getLedgerEntry('entry-1')
+    ).resolves.toMatchObject({
+      status: 'pending',
+      sideEffects: { publicComment: 'pending', remove: 'pending' },
+    });
+    await expect(
+      harness.repository.getFormNonce('nonce-1')
+    ).resolves.toMatchObject({
+      consumedAtMs: nowMs,
+      entryId: 'entry-1',
+    });
+
+    const retry = await handleEnforcementSubmit(form, harness.dependencies);
+    expect(retry.showToast).toContain('Strike already recorded');
+    expect(retry.showToast).toContain('Active total is unavailable');
+    expect(harness.post.addComment).not.toHaveBeenCalled();
+    expect(harness.post.remove).not.toHaveBeenCalled();
+    expect(harness.reddit.addModNote).not.toHaveBeenCalled();
+    expect(harness.reddit.modMail.createConversation).not.toHaveBeenCalled();
+  });
+
+  it('reports a recorded strike if only the final side-effect write fails', async () => {
+    const harness = createHarness();
+    await harness.repository.saveFormNonce(buildNonce());
+    const persist = harness.repository.updateLedgerEntrySideEffects.bind(
+      harness.repository
+    );
+    vi.spyOn(harness.repository, 'updateLedgerEntrySideEffects').mockImplementation(
+      async (entry) => {
+        if (entry.status !== 'pending') {
+          throw new Error('Final ledger status is unavailable.');
+        }
+        return persist(entry);
+      }
+    );
+
+    const form = { formNonce: 'nonce-1', ruleId: 'rule-general' };
+    const response = await handleEnforcementSubmit(form, harness.dependencies);
+    expect(response.showToast).toContain('Strike recorded');
+    expect(response.showToast).toContain('Active total: 3.');
+    expect(response.showToast).toContain('side-effect status');
+    await expect(
+      harness.repository.getLedgerEntry('entry-1')
+    ).resolves.toMatchObject({
+      status: 'pending',
+      publicCommentId: 't1_warning',
+      userNoticeId: 'modmail-1',
+    });
+
+    const retry = await handleEnforcementSubmit(form, harness.dependencies);
+    expect(retry.showToast).toContain('Strike already recorded');
+    expect(harness.post.addComment).toHaveBeenCalledTimes(1);
+    expect(harness.post.remove).toHaveBeenCalledTimes(1);
   });
 
   it('returns an existing warn-and-remove entry when a retry sees removed content', async () => {
@@ -366,6 +593,25 @@ describe('handleEnforcementSubmit', () => {
 
     expect(firstResponse.showToast).toContain('Strike recorded');
     expect(retryResponse.showToast).toContain('Strike already recorded');
+    expect(harness.post.addComment).toHaveBeenCalledTimes(1);
+    expect(harness.post.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns an existing replay when its active-total config is unavailable', async () => {
+    const harness = createHarness();
+    await harness.repository.saveFormNonce(buildNonce());
+    const form = { formNonce: 'nonce-1', ruleId: 'rule-general' };
+    const first = await handleEnforcementSubmit(form, harness.dependencies);
+    expect(first.showToast).toContain('Strike recorded');
+
+    const getConfig = harness.dependencies.configRepository.getConfig;
+    getConfig.mockRejectedValueOnce(new Error('Config unavailable.'));
+    const replay = await handleEnforcementSubmit(form, harness.dependencies);
+
+    expect(replay.showToast).toContain('Strike already recorded');
+    expect(replay.showToast).toContain('Active total is unavailable');
+    expect(getConfig).toHaveBeenCalledTimes(2);
+    expect(harness.reddit.getPostById).toHaveBeenCalledTimes(1);
     expect(harness.post.addComment).toHaveBeenCalledTimes(1);
     expect(harness.post.remove).toHaveBeenCalledTimes(1);
   });

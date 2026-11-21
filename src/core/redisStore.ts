@@ -18,6 +18,7 @@ export type ZRangeOptions = {
 
 export interface RedisStore {
   get(key: string): Promise<string | null>;
+  mGet(keys: string[]): Promise<(string | null)[]>;
   set(key: string, value: string, options?: RedisSetOptions): Promise<void>;
   del(...keys: string[]): Promise<void>;
   incrBy(key: string, value: number): Promise<void>;
@@ -76,6 +77,10 @@ export class FakeRedisStore implements RedisStore {
     }
 
     return record.value;
+  }
+
+  async mGet(keys: string[]): Promise<(string | null)[]> {
+    return Promise.all(keys.map((key) => this.get(key)));
   }
 
   async set(

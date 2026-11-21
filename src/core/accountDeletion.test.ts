@@ -114,7 +114,7 @@ describe('account deletion checker', () => {
       maxRuntimeMs: 10_000,
     });
 
-    expect(reddit.getAccountState).toHaveBeenCalledWith('t2_user');
+    expect(reddit.getAccountState).toHaveBeenCalledWith('t2_user', expect.any(Function));
     await expect(repo.getLedgerEntry(entry.entryId)).resolves.toBeNull();
     await expect(
       store.zRange('post:t3_target:entries', 0, -1)
@@ -319,7 +319,7 @@ describe('account deletion checker', () => {
     ]);
   });
 
-  it('stops account deletion checks when the runtime budget is exhausted', async () => {
+  it('defers the purge and later accounts when a profile lookup exhausts the runtime budget', async () => {
     const store = new FakeRedisStore();
     const repo = new LedgerRepository(store);
     const first = buildEntry({
@@ -361,16 +361,48 @@ describe('account deletion checker', () => {
       })
     ).resolves.toMatchObject({
       checked: 1,
-      deletedUsers: 1,
-      deletedEntries: 1,
+      deletedUsers: 0,
+      deletedEntries: 0,
       failedChecks: 0,
       remainingEntries: 0,
       stoppedEarly: true,
     });
 
     expect(reddit.getAccountState).toHaveBeenCalledTimes(1);
-    await expect(repo.getLedgerEntry(first.entryId)).resolves.toBeNull();
+    await expect(repo.getLedgerEntry(first.entryId)).resolves.toEqual(first);
     await expect(repo.getLedgerEntry(second.entryId)).resolves.toEqual(second);
+  });
+
+  it('pauses a large account purge at the deadline and resumes the remaining entries', async () => {
+    const store = new FakeRedisStore();
+    const repo = new LedgerRepository(store);
+    const first = buildEntry({ entryId: 'entry-1' });
+    const second = buildEntry({ entryId: 'entry-2', createdAtMs: nowMs + 1 });
+    await seedEntry(store, first);
+    await seedEntry(store, second);
+
+    let clock = 0;
+    const readEntry = repo.getLedgerEntry.bind(repo);
+    vi.spyOn(repo, 'getLedgerEntry').mockImplementationOnce(async (entryId) => {
+      const entry = await readEntry(entryId);
+      clock = 1_000;
+      return entry;
+    });
+    const runCheck = (hoursLater: number) => runAccountDeletionCheck({
+      ledgerRepository: repo,
+      getAccountState: async () => 'deleted',
+      getNowMs: () => clock,
+      nowMs: nowMs + hoursLater * 60 * 60 * 1_000,
+      payload: { maxRuntimeMs: 1_000 },
+    });
+
+    await expect(runCheck(48)).resolves.toMatchObject({
+      deletedEntries: 1,
+      deletedUsers: 0,
+      stoppedEarly: true,
+    });
+    await expect(readEntry(second.entryId)).resolves.toEqual(second);
+    await expect(runCheck(49)).resolves.toMatchObject({ deletedEntries: 1, deletedUsers: 1 });
   });
 
   it('continues after a per-user lookup failure', async () => {

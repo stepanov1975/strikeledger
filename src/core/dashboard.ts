@@ -130,16 +130,23 @@ export class DashboardRepository {
     record: DashboardPostRecord,
     claim: string
   ): Promise<void> {
-    await this.store.runTransaction(
-      [dashboardPostKey, dashboardPostCreationKey],
-      async () => {
-        if ((await this.store.get(dashboardPostCreationKey)) !== claim) {
-          throw new Error('StrikeLedger dashboard creation claim expired.');
+    const finalize = () =>
+      this.store.runTransaction(
+        [dashboardPostKey, dashboardPostCreationKey],
+        async () => {
+          if ((await this.store.get(dashboardPostCreationKey)) !== claim) {
+            const existing = await this.getDashboardPost(record.subredditName);
+            return existing?.postId === record.postId;
+          }
+          await this.saveDashboardPost(record);
+          await this.store.del(dashboardPostCreationKey);
+          return true;
         }
-        await this.saveDashboardPost(record);
-        await this.store.del(dashboardPostCreationKey);
-      }
-    );
+      );
+    const saved = await finalize().catch(() => finalize());
+    if (!saved) {
+      throw new Error('StrikeLedger dashboard creation claim expired.');
+    }
   }
 
   async saveViewContext(record: ViewContextRecord): Promise<void> {

@@ -14,11 +14,14 @@ The dashboard custom post is the launch surface for moderator History, compact i
 ## Primary Files
 
 - `src/routes/menu.ts`: creates or locates the dashboard post and stores pending view requests.
-- `src/routes/api.ts`: bootstrap, inline profile preview, history, profile summary, self-summary, settings, reversal, and recalculation endpoints.
+- `src/routes/api.ts` handles dashboard requests, moderator access, and responses.
 - `src/core/dashboard.ts`: dashboard post record and view-context storage.
-- `src/client/dashboard.ts`: plain TypeScript dashboard UI.
+- `src/core/reversal.ts` owns Reversal and its delivery outcome.
+- `src/client/dashboard.ts` owns launch and view selection.
+- `src/client/dashboardAdmin.ts` owns rule editing, revisioned saves, and maintenance.
+- `src/client/dashboardHistory.ts` owns moderator History, pagination, and reversal controls.
 - `src/client/dashboardLaunch.ts`: client launch resolution.
-- `src/client/compactEntryRows.ts`: compact limited-view row model.
+- `src/client/compactEntryRows.ts` formats compact History rows.
 - `src/routes/permissions.ts`: server-side access checks.
 
 ## Key Invariants

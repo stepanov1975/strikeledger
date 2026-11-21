@@ -18,14 +18,6 @@ export type DashboardLaunch = {
 
 export type DashboardWebViewMode = 'inline' | 'expanded';
 
-export type DashboardModeContent = 'launcher' | 'dashboard';
-
-export type DashboardBootstrapRefreshState = {
-  mode: DashboardWebViewMode;
-  previousMode: DashboardWebViewMode | null;
-  hasBootstrap: boolean;
-};
-
 export const DASHBOARD_ENTRYPOINT = 'dashboard';
 
 export const EXPANDED_DASHBOARD_VIEWS = [
@@ -40,17 +32,6 @@ const isDashboardView = (
 
 export const shouldKeepDashboardContext = (view: DashboardView): boolean =>
   view === 'history';
-
-export const getDashboardModeContent = (
-  mode: DashboardWebViewMode
-): DashboardModeContent => (mode === 'expanded' ? 'dashboard' : 'launcher');
-
-export const shouldRefreshDashboardBootstrap = ({
-  mode,
-  previousMode,
-  hasBootstrap,
-}: DashboardBootstrapRefreshState): boolean =>
-  mode === 'expanded' && (!hasBootstrap || previousMode !== 'expanded');
 
 export const formatInlineRemovalSummary = (
   removalsByRule: Record<string, number>,

@@ -58,6 +58,12 @@ export const findEnabledRule = (
 ): RuleConfig | null =>
   getEnabledRules(config).find((rule) => rule.id === ruleId) ?? null;
 
+export const enforcementRuleOptionLabel = (
+  config: StrikeLedgerConfig,
+  rule: RuleConfig,
+  action: StrikeAction
+): string => `${rule.label} (+${getRulePoints(config, rule, action)})`;
+
 export const normalizeSelectValue = (value: unknown): string | null => {
   const normalized = Array.isArray(value) ? value[0] : value;
 

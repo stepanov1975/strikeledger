@@ -20,6 +20,10 @@ export class DevvitRedisStore implements RedisStore {
     return (await this.redis.get(key)) ?? null;
   }
 
+  async mGet(keys: string[]): Promise<(string | null)[]> {
+    return this.redis.mGet(keys);
+  }
+
   async set(
     key: string,
     value: string,

@@ -47,6 +47,7 @@ const buildClients = () => {
       calls.push('redis.get');
       return 'value';
     }),
+    mGet: vi.fn(async () => ['first value', null, 'last value']),
     set: vi.fn(),
     del: vi.fn(),
     incrBy: vi.fn(),
@@ -63,6 +64,20 @@ const buildClients = () => {
 };
 
 describe('DevvitRedisStore', () => {
+  it('batches reads and preserves missing value positions', async () => {
+    const { redis } = buildClients();
+    const store = new DevvitRedisStore(redis);
+    const keys = ['first', 'missing', 'last'];
+
+    await expect(store.mGet(keys)).resolves.toEqual([
+      'first value',
+      null,
+      'last value',
+    ]);
+    expect(redis.mGet).toHaveBeenCalledExactlyOnceWith(keys);
+    expect(redis.get).not.toHaveBeenCalled();
+  });
+
   it('watches keys, reads normally, queues writes, and execs', async () => {
     const { calls, redis, transaction } = buildClients();
     const store = new DevvitRedisStore(redis);

@@ -31,6 +31,33 @@ describe('DashboardRepository', () => {
     await expect(repo.getDashboardPost('othersub')).resolves.toBeNull();
   });
 
+  it('preserves a competing claim and post when dashboard finalization loses ownership', async () => {
+    const { repo, store } = createRepo();
+    const claim = await repo.claimDashboardPostCreation('testsub');
+    const dashboard = {
+      postId: 't3_dashboard',
+      subredditName: 'testsub',
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    const earlierDashboard = { ...dashboard, postId: 't3_other' };
+
+    await expect(
+      repo.completeDashboardPostCreation(earlierDashboard, 'earlier-claim')
+    ).rejects.toThrow('claim expired');
+    await expect(store.get('dashboard_post_creation')).resolves.toBe(claim);
+    await expect(repo.getDashboardPost('testsub')).resolves.toBeNull();
+
+    const read = vi.spyOn(store, 'get');
+    await repo.completeDashboardPostCreation(dashboard, claim ?? '');
+    expect(read).toHaveBeenCalledExactlyOnceWith('dashboard_post_creation');
+
+    await expect(
+      repo.completeDashboardPostCreation(earlierDashboard, 'earlier-claim')
+    ).rejects.toThrow('claim expired');
+    await expect(repo.getDashboardPost('testsub')).resolves.toEqual(dashboard);
+  });
+
   it('stores view context records and cleanup indexes in one transaction', async () => {
     const { repo, store } = createRepo();
     const times = createExpiringTimes(nowMs);

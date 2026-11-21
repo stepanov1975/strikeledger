@@ -19,6 +19,10 @@ class SchedulerRedisMock {
     return this.values.get(key);
   }
 
+  async mGet(keys: string[]): Promise<(string | null)[]> {
+    return Promise.all(keys.map(async (key) => (await this.get(key)) ?? null));
+  }
+
   async set(
     key: string,
     value: string,
@@ -170,7 +174,7 @@ const buildEntry = (
   ...overrides,
 });
 
-const loadScheduler = async () => {
+const loadScheduler = async (subredditName?: string) => {
   vi.resetModules();
   const redis = new SchedulerRedisMock();
   const reddit = {
@@ -182,7 +186,12 @@ const loadScheduler = async () => {
   };
   const settings = { getAll: vi.fn(async () => ({})) };
 
-  vi.doMock('@devvit/web/server', () => ({ reddit, redis, settings }));
+  vi.doMock('@devvit/web/server', () => ({
+    context: { subredditName },
+    reddit,
+    redis,
+    settings,
+  }));
   const { schedulerRoutes } = await import('./scheduler');
   return { reddit, redis, schedulerRoutes };
 };
@@ -192,12 +201,12 @@ afterEach(() => {
 });
 
 describe('scheduler routes', () => {
-  it('runs scheduled ledger cleanup with task data for the current subreddit', async () => {
+  it.each([undefined, 'testsub'])('runs scheduled cleanup with request subreddit %s', async (subredditName) => {
     const nowMs = Date.UTC(2026, 0, 1);
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     const oldMs = nowMs - 400 * 24 * 60 * 60 * 1000;
-    const { reddit, redis, schedulerRoutes } = await loadScheduler();
+    const { reddit, redis, schedulerRoutes } = await loadScheduler(subredditName);
     const entry = buildEntry(oldMs);
 
     await redis.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
@@ -229,7 +238,7 @@ describe('scheduler routes', () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({});
-    expect(reddit.getCurrentSubreddit).toHaveBeenCalled();
+    expect(reddit.getCurrentSubreddit).toHaveBeenCalledTimes(subredditName ? 0 : 1);
     expect(redis.values.has('ledger_entry:old-inactive')).toBe(true);
   });
 
@@ -468,6 +477,141 @@ describe('scheduler routes', () => {
     expect(redis.values.has('ledger_entry:entry-0')).toBe(false);
     expect(redis.values.has('account_deletion_notice_offset:t2_user')).toBe(false);
     expect(await redis.zRange('users:tracked', 0, -1)).toEqual([]);
+  });
+
+  it('finds a readable deletion notice after an unreadable ledger row', async () => {
+    const nowMs = Date.UTC(2026, 0, 1);
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const { reddit, redis, schedulerRoutes } = await loadScheduler();
+    reddit.getUserById.mockResolvedValue(undefined);
+    reddit.modMail.getConversation.mockResolvedValueOnce({
+      conversation: { participant: { id: 't2_user', isDeleted: true } },
+    });
+    const oldMs = nowMs - 2 * 24 * 60 * 60 * 1_000;
+    const notice = buildEntry(oldMs, {
+      entryId: 'readable-notice',
+      reversalUserNoticeId: 'confirming',
+    });
+    const unrelated = buildEntry(oldMs + 1, {
+      entryId: 'unrelated-notice',
+      userKey: 'id:t2_other',
+      userNoticeId: 'unrelated',
+    });
+    for (const [entryId, raw, score] of [
+      [notice.entryId, JSON.stringify({ ...notice, userNoticeId: 42 }), oldMs],
+      [unrelated.entryId, JSON.stringify(unrelated), oldMs + 1],
+      ['unreadable', '{bad', oldMs + 2],
+    ] as const) {
+      await redis.set(`ledger_entry:${entryId}`, raw);
+      await redis.zAdd('user:id:t2_user:ledger', { member: entryId, score });
+    }
+    await redis.zAdd('users:tracked', { member: 't2_user', score: oldMs });
+
+    const response = await schedulerRoutes.request('/account-deletion-check', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'accountDeletionCheck' }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(reddit.modMail.getConversation).toHaveBeenCalledExactlyOnceWith({
+      conversationId: 'confirming',
+      markRead: false,
+    });
+    expect(redis.values.has('ledger_entry:readable-notice')).toBe(false);
+    expect(redis.values.get('ledger_entry:unreadable')).toBe('{bad');
+    expect(redis.values.has('ledger_entry:unrelated-notice')).toBe(true);
+    expect(redis.values.has('account_deletion_confirmed:t2_user')).toBe(true);
+  });
+
+  it('resumes Modmail confirmation after reaching the deadline inside a page', async () => {
+    const nowMs = Date.UTC(2026, 0, 1);
+    const hourMs = 60 * 60 * 1000;
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const { reddit, redis, schedulerRoutes } = await loadScheduler();
+    const entry = buildEntry(nowMs - 48 * hourMs, {
+      userNoticeId: 'slow',
+      reversalUserNoticeId: 'confirming',
+    });
+    await redis.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
+    await redis.zAdd('user:id:t2_user:ledger', { member: entry.entryId, score: entry.createdAtMs });
+    await redis.zAdd('users:tracked', { member: entry.userId, score: entry.createdAtMs });
+    reddit.getUserById.mockResolvedValue(undefined);
+    reddit.modMail.getConversation
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(nowMs + 1_000);
+        return { conversation: { participant: { id: entry.userId, isDeleted: false } } };
+      })
+      .mockResolvedValueOnce({
+        conversation: { participant: { id: entry.userId, isDeleted: true } },
+      });
+    const runCheck = () => schedulerRoutes.request('/account-deletion-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'accountDeletionCheck', data: { maxRuntimeMs: 1_000 } }),
+    });
+
+    expect((await runCheck()).status).toBe(200);
+    expect(reddit.modMail.getConversation).toHaveBeenCalledTimes(1);
+    expect(redis.values.has(`ledger_entry:${entry.entryId}`)).toBe(true);
+
+    vi.setSystemTime(nowMs + hourMs);
+    expect((await runCheck()).status).toBe(200);
+    expect(reddit.modMail.getConversation).toHaveBeenNthCalledWith(2, {
+      conversationId: 'confirming',
+      markRead: false,
+    });
+    expect(redis.values.has(`ledger_entry:${entry.entryId}`)).toBe(false);
+  });
+
+  it('does not save a deletion marker after retention untracks the account', async () => {
+    const nowMs = Date.UTC(2026, 0, 1);
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const { reddit, redis, schedulerRoutes } = await loadScheduler();
+    const entry = buildEntry(nowMs - 400 * 24 * 60 * 60 * 1000, {
+      userNoticeId: 'confirming',
+    });
+    const indexedEntry = { member: entry.entryId, score: entry.createdAtMs };
+    await redis.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
+    await redis.zAdd('user:id:t2_user:ledger', indexedEntry);
+    await redis.zAdd('ledger:testsub:entries', indexedEntry);
+    await redis.zAdd('users:tracked', {
+      member: entry.userId,
+      score: entry.createdAtMs,
+    });
+    reddit.getUserById.mockResolvedValue(undefined);
+    const requestTask = (endpoint: string, name: string, data = {}) =>
+      schedulerRoutes.request(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, data }),
+      });
+    const runRetention = vi.fn(() =>
+      requestTask('/ledger-cleanup', 'ledgerCleanup')
+    );
+    reddit.modMail.getConversation.mockImplementationOnce(async () => {
+      await runRetention();
+      vi.setSystemTime(nowMs + 1_000);
+      return {
+        conversation: { participant: { id: entry.userId, isDeleted: true } },
+      };
+    });
+
+    const response = await requestTask(
+      '/account-deletion-check',
+      'accountDeletionCheck',
+      { maxRuntimeMs: 1_000 }
+    );
+
+    expect(response.status).toBe(200);
+    expect(runRetention).toHaveBeenCalledOnce();
+    expect(redis.values.has(`ledger_entry:${entry.entryId}`)).toBe(false);
+    expect(await redis.zScore('users:tracked', entry.userId)).toBeUndefined();
+    expect(redis.values.has(`account_deletion_confirmed:${entry.userId}`)).toBe(
+      false
+    );
   });
 
   it('registers scheduled tasks in Devvit config', () => {

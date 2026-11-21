@@ -5,7 +5,7 @@ import {
   type SideEffects,
   type StrikeLedgerConfig,
 } from './domain';
-import { logError } from './logging';
+import { logError, logWarn } from './logging';
 import { renderTemplate, type TemplateValues } from './templates';
 
 const MAX_NATIVE_MOD_NOTE_LENGTH = 250;
@@ -265,6 +265,27 @@ const logCheckpointFailure = (entry: LedgerEntry, error: unknown): void => {
     },
     error
   );
+};
+
+export const persistFinalSideEffects = async (
+  entry: LedgerEntry,
+  persistEntry: (entry: LedgerEntry) => Promise<LedgerEntry | null>
+): Promise<LedgerEntry | null> => {
+  const details = {
+    entryId: entry.entryId,
+    subredditName: entry.subredditName,
+    attemptedStatus: entry.status,
+  };
+  try {
+    const savedEntry = await persistEntry(entry);
+    if (!savedEntry) {
+      logWarn('side_effect.final_entry_missing', details);
+    }
+    return savedEntry;
+  } catch (error) {
+    logError('side_effect.final_status_save_failed', details, error);
+    return null;
+  }
 };
 
 const executePublicCommentOptions = async (

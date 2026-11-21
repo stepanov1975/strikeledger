@@ -109,6 +109,51 @@ describe('ConfigRepository', () => {
     );
   });
 
+  it('treats blank overrides in stored version-1 rule config as defaults', async () => {
+    const { repo, store } = createRepo();
+    await store.set('config', JSON.stringify({
+      ...DEFAULT_CONFIG,
+      rules: [{ ...DEFAULT_RULE, publicTemplate: '', internalNoteTemplate: ' \n ' }],
+    }));
+
+    await expect(repo.getConfig()).resolves.toEqual(DEFAULT_CONFIG);
+  });
+
+  it('saves blank rule overrides as defaults and preserves nonblank template text', async () => {
+    const { repo, store } = createRepo();
+    const ruleWithTemplate = {
+      id: 'rule-other',
+      label: 'Other rule',
+      enabled: true,
+      publicTemplate: ' Text for {ruleLabel}. ',
+    };
+    const expectedRules = [DEFAULT_RULE, ruleWithTemplate];
+
+    const result = await repo.saveConfig({
+      expectedRevision: 1,
+      moderatorUsername: 'mod-a',
+      timestampMs: nowMs,
+      nextConfig: {
+        ...DEFAULT_CONFIG,
+        rules: [
+          { ...DEFAULT_RULE, publicTemplate: '   ', internalNoteTemplate: '' },
+          ruleWithTemplate,
+        ],
+      },
+    });
+
+    expect(result).toMatchObject({
+      status: 'saved',
+      config: { rules: expectedRules },
+    });
+    await expect(repo.getConfig()).resolves.toEqual({
+      ...DEFAULT_CONFIG,
+      revision: 2,
+      rules: expectedRules,
+    });
+    expect(JSON.parse((await store.get('config'))!).rules).toEqual(expectedRules);
+  });
+
   it('overlays native install settings onto the stored rule config', async () => {
     const { repo } = createRepo({
       warnPoints: 2,

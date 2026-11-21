@@ -1,3 +1,4 @@
+import { normalizeRuleTemplates } from '../core/config';
 import {
   ACTION_LABELS,
   STRIKE_ACTIONS,
@@ -420,14 +421,14 @@ const collectRule = (row: HTMLElement): RuleConfig => {
     'internalNoteTemplate'
   ).value;
 
-  return {
+  return normalizeRuleTemplates({
     id: getRuleInput(row, 'id').value.trim(),
     label: getRuleInput(row, 'label').value.trim(),
     enabled: getRuleInput(row, 'enabled').checked,
-    ...(publicTemplate.trim() ? { publicTemplate } : {}),
-    ...(internalNoteTemplate.trim() ? { internalNoteTemplate } : {}),
+    publicTemplate,
+    internalNoteTemplate,
     ...(Object.keys(pointOverrides).length > 0 ? { pointOverrides } : {}),
-  };
+  });
 };
 
 const getCurrentRuleEditors = (rulesList: HTMLElement): RuleConfig[] =>

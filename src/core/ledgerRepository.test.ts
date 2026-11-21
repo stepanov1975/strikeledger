@@ -579,6 +579,37 @@ describe('LedgerRepository', () => {
     await expect(repo.getUserLedger('id:t2_user')).resolves.toHaveLength(1);
   });
 
+  it.each(['retention', 'confirmed-account purge'])(
+    '%s resumes past a structurally invalid version-1 row',
+    async (workflow) => {
+      const { repo, store } = createRepo();
+      const old = nowMs - 400 * MS_PER_DAY;
+      const malformed = buildEntry({ entryId: 'malformed', createdAtMs: old });
+      const valid = buildEntry({ entryId: 'valid', createdAtMs: old + 1 });
+      await seedEntry(store, malformed);
+      await seedEntry(store, valid);
+      const raw = JSON.stringify({ ...malformed, idempotencyInputs: undefined });
+      await store.set('ledger_entry:malformed', raw);
+
+      await store.set('account_deletion_confirmed:t2_user', '1');
+      const clean = () =>
+        workflow === 'retention'
+          ? repo.cleanupLedger({
+              config: DEFAULT_CONFIG,
+              maxEntries: 1,
+              nowMs,
+              retentionDays: 365,
+              subredditName: 'testsub',
+            })
+          : repo.deleteUserLedgerByUserId('t2_user', 1);
+
+      await expect(clean()).resolves.toMatchObject({ scanned: 1, deleted: 0 });
+      await expect(clean()).resolves.toMatchObject({ scanned: 1, deleted: 1 });
+      await expect(repo.getLedgerEntry('valid')).resolves.toBeNull();
+      await expect(store.get('ledger_entry:malformed')).resolves.toBe(raw);
+    }
+  );
+
   it('resumes confirmed purges after full unreadable pages and a deadline', async () => {
     const { repo, store } = createRepo();
     const userId = 't2_user';
@@ -618,11 +649,13 @@ describe('LedgerRepository', () => {
     await expect(store.get(confirmationKey)).resolves.toBe('purge:2');
 
     let deadlineReached = false;
-    const read = repo.getLedgerEntry.bind(repo);
-    vi.spyOn(repo, 'getLedgerEntry').mockImplementationOnce(async (entryId) => {
-      const entry = await read(entryId);
-      deadlineReached = true;
-      return entry;
+    const read = store.get.bind(store);
+    vi.spyOn(store, 'get').mockImplementation(async (key) => {
+      const raw = await read(key);
+      if (key === 'ledger_entry:null-record') {
+        deadlineReached = true;
+      }
+      return raw;
     });
     await expect(
       repo.deleteUserLedgerByUserId(userId, 2, () => deadlineReached)
@@ -1551,6 +1584,47 @@ describe('LedgerRepository', () => {
       });
     }
   );
+
+  it('keeps later target History pages when an earlier row is scrubbed during the read', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't1_deleted';
+    for (const [index, entryId] of ['oldest', 'middle', 'newest'].entries()) {
+      await seedEntry(store, buildEntry({
+        entryId,
+        targetId,
+        targetKind: 'comment',
+        createdAtMs: nowMs + index,
+      }));
+    }
+    const first = await repo.getHistoryPage({ targetId }, 0, 1, 'testsub');
+    expect(first).toMatchObject({ entries: [{ entryId: 'newest' }], nextOffset: 1 });
+
+    const read = store.zRangeWithScores.bind(store);
+    let scrubbed = false;
+    vi.spyOn(store, 'zRangeWithScores').mockImplementation(
+      async (key, start, stop, options) => {
+        if (
+          key === `target:${targetId}:entries` &&
+          start === 1 && stop === 2 && options?.reverse &&
+          !scrubbed
+        ) {
+          scrubbed = true;
+          await repo.markTargetDeleted({
+            targetId,
+            targetKind: 'comment',
+            deletedAtMs: nowMs + 3,
+          });
+        }
+        return read(key, start, stop, options);
+      }
+    );
+
+    const second = await repo.getHistoryPage({ targetId }, first.nextOffset!, 1, 'testsub');
+    expect(scrubbed).toBe(true);
+    expect(second).toMatchObject({ entries: [{ entryId: 'middle' }], nextOffset: 2 });
+    await expect(repo.getHistoryPage({ targetId }, second.nextOffset!, 1, 'testsub'))
+      .resolves.toMatchObject({ entries: [{ entryId: 'oldest' }], nextOffset: null });
+  });
 
   it('reads only the requested rows and lookahead at a deep target History offset', async () => {
     const { repo, store } = createRepo();

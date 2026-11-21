@@ -1750,7 +1750,7 @@ describe('api routes', () => {
       userKey: 'id:t2_someuser',
       activeTotal: 3,
     });
-    expect(reddit.getUserById).toHaveBeenCalledWith('t2_someuser');
+    expect(reddit.getUserById).not.toHaveBeenCalled();
   });
 
   it('filters manual recalculation totals to the current subreddit', async () => {
@@ -1808,6 +1808,44 @@ describe('api routes', () => {
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({ error: 'missing_user' });
     expect(redis.values.has('user:id:t3_post:active_total')).toBe(false);
+  });
+
+  it('looks up and recalculates a retained ledger by ID when the Reddit profile is unavailable', async () => {
+    const { api, reddit, redis } = await loadApi(['all']);
+    reddit.getUserById.mockResolvedValue(undefined);
+    await seedLedger(redis, buildEntry({
+      entryId: 'current',
+      userId: 't2_retained',
+      userKey: 'id:t2_retained',
+      username: 'RetainedUser',
+    }));
+    await seedLedger(redis, buildEntry({
+      entryId: 'other-subreddit',
+      userId: 't2_retained',
+      userKey: 'id:t2_retained',
+      subredditName: 'othersub',
+      username: 'OtherName',
+      createdAtMs: Date.now() + 1,
+    }));
+
+    const response = await api.request('/history?userKey=id:t2_retained');
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      context: { userKey: 'id:t2_retained', authorName: 'RetainedUser' },
+      activeTotal: 3,
+      entries: [{ entryId: 'current' }],
+    });
+
+    const recalculated = await api.request('/recalculate-user-total', {
+      method: 'POST',
+      body: JSON.stringify({ userKey: 'id:t2_retained' }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(recalculated.status).toBe(200);
+    await expect(recalculated.json()).resolves.toEqual({
+      userKey: 'id:t2_retained',
+      activeTotal: 3,
+    });
   });
 
   it('does not recreate cached totals for deleted direct user IDs', async () => {

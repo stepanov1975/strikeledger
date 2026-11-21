@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T19:19:30.418Z",
+  "generatedAt": "2026-11-21T19:41:50.874Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1478,6 +1478,7 @@
         "src/client/dashboardDom.ts",
         "src/client/dashboardRequests.ts",
         "src/client/ruleImport.ts",
+        "src/core/config.ts",
         "src/core/domain.ts"
       ],
       "tests": [],
@@ -1733,6 +1734,7 @@
         "getMaxDecayIntervalDays",
         "getRulePoints",
         "getUnnumberedRuleLabel",
+        "normalizeRuleTemplates",
         "validateConfig"
       ],
       "imports": [
@@ -2408,6 +2410,7 @@
         "src/core/ledgerCleanup.ts",
         "src/core/ledgerRepository.ts",
         "src/core/logging.ts",
+        "src/core/redisStore.ts",
         "src/core/reversal.ts",
         "src/core/scoring.ts",
         "src/routes/permissions.ts",
@@ -4628,6 +4631,11 @@
     },
     {
       "from": "src/client/dashboardAdmin.ts",
+      "to": "src/core/config.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/client/dashboardAdmin.ts",
       "to": "src/core/domain.ts",
       "kind": "imports"
     },
@@ -5139,6 +5147,11 @@
     {
       "from": "src/routes/api.ts",
       "to": "src/core/logging.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/api.ts",
+      "to": "src/core/redisStore.ts",
       "kind": "imports"
     },
     {

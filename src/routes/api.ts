@@ -18,6 +18,7 @@ import {
   LedgerRepository,
 } from '../core/ledgerRepository';
 import { logInfo, logWarn, type LogDetails } from '../core/logging';
+import { isRedisTransactionConflictError } from '../core/redisStore';
 import { runReversal } from '../core/reversal';
 import { calculateActivePoints } from '../core/scoring';
 import { getModeratorAccess, type ModeratorAccess } from './permissions';
@@ -100,14 +101,10 @@ const parseHistoryOffset = (value: string | undefined): number | null => {
 const trimString = (value: unknown): string | null =>
   typeof value === 'string' ? value.trim() : null;
 
-const parseUserIdInput = (rawUserKey: string | null): string | null => {
-  if (rawUserKey?.startsWith('id:')) {
-    const userId = rawUserKey.slice(3).trim();
-    return getUserKey({ userId }) ? userId : null;
-  }
-
-  return null;
-};
+const parseUserKeyInput = (rawUserKey: string | null): string | null =>
+  rawUserKey?.startsWith('id:')
+    ? getUserKey({ userId: rawUserKey.slice(3) })
+    : null;
 
 const trimUsernamePrefix = (username: string): string =>
   username.trim().replace(/^u\//i, '');
@@ -142,27 +139,30 @@ const serializeRedditRuleImport = (
 const getUserLookupContext = async (
   subredditName: string,
   rawUserKey: string | null,
-  username: string | null
+  username: string | null,
+  ledgerRepository: Pick<LedgerRepository, 'getHistoryPage'>
 ): Promise<UserViewContext | null> => {
-  const rawAuthorName = username;
-  const authorName = rawAuthorName ? trimUsernamePrefix(rawAuthorName) : null;
-  const userId = parseUserIdInput(rawUserKey);
-
-  if (userId) {
-    const user = await reddit.getUserById(userId as `t2_${string}`);
-    const resolvedUserKey = user?.id ? getUserKey({ userId: user.id }) : null;
-    if (!resolvedUserKey) {
-      return null;
+  const userKey = parseUserKeyInput(rawUserKey);
+  if (userKey) {
+    const userId = userKey.slice(3) as `t2_${string}`;
+    const { entries } = await ledgerRepository.getHistoryPage(
+      { userKey },
+      0,
+      1,
+      subredditName
+    );
+    const [entry] = entries;
+    if (entry?.userId === userId && entry.userKey === userKey) {
+      return { subredditName, userKey, authorName: entry.username };
     }
-    const resolvedAuthorName = user?.username ?? authorName;
 
-    return {
-      subredditName,
-      userKey: resolvedUserKey,
-      ...(resolvedAuthorName ? { authorName: resolvedAuthorName } : {}),
-    };
+    const user = await reddit.getUserById(userId);
+    return user?.id === userId
+      ? { subredditName, userKey, authorName: user.username }
+      : null;
   }
 
+  const authorName = username ? trimUsernamePrefix(username) : null;
   if (!authorName) {
     return null;
   }
@@ -211,6 +211,7 @@ const getAuthorizedUserViewContext = async (
   token: string | undefined,
   subredditName: string,
   dashboardRepository: DashboardRepository,
+  ledgerRepository: LedgerRepository,
   access: ModeratorAccess,
   rawUserKey: string | null = null,
   username: string | null = null
@@ -231,7 +232,8 @@ const getAuthorizedUserViewContext = async (
   const lookupContext = await getUserLookupContext(
     subredditName,
     rawUserKey,
-    username
+    username,
+    ledgerRepository
   );
   if (!lookupContext) {
     return { status: 'ok', context: null };
@@ -525,6 +527,7 @@ api.get('/history', async (c) => {
     c.req.query('contextToken'),
     apiAccess.subredditName,
     dashboardRepository,
+    ledgerRepository,
     apiAccess.access,
     trimString(c.req.query('userKey')),
     trimString(c.req.query('username'))
@@ -580,14 +583,26 @@ api.get('/history', async (c) => {
     page = view;
     activeTotal = view.activeTotal;
   } else {
-    page = scope
-      ? await ledgerRepository.getHistoryPage(
-          scope,
-          offset,
-          HISTORY_PAGE_SIZE,
-          apiAccess.subredditName
-        )
-      : { entries: [], nextOffset: null };
+    try {
+      page = scope
+        ? await ledgerRepository.getHistoryPage(
+            scope,
+            offset,
+            HISTORY_PAGE_SIZE,
+            apiAccess.subredditName
+          )
+        : { entries: [], nextOffset: null };
+    } catch (error) {
+      if (!isRedisTransactionConflictError(error)) {
+        throw error;
+      }
+      logWarn('api.history.index_changed', {
+        subredditName: apiAccess.subredditName,
+        targetId: context.targetId,
+        offset,
+      });
+      return c.json({ error: 'history_busy' }, 503);
+    }
     if (context.userKey) {
       const cached = await ledgerRepository.getCachedActiveTotal(
         context.userKey,
@@ -840,7 +855,12 @@ api.post('/recalculate-user-total', async (c) => {
   const username = trimString(payload.username);
   const lookupContext =
     context ??
-    (await getUserLookupContext(apiAccess.subredditName, rawUserKey, username));
+    (await getUserLookupContext(
+      apiAccess.subredditName,
+      rawUserKey,
+      username,
+      ledgerRepository
+    ));
   const userKey = lookupContext?.userKey;
   const userKeys = lookupContext ? getContextUserKeys(lookupContext) : [];
 

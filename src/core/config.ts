@@ -24,6 +24,16 @@ export const getUnnumberedRuleLabel = (label: string): string => {
   return trimmed.replace(RULE_NUMBER_PREFIX, '').trim() || trimmed;
 };
 
+export const normalizeRuleTemplates = ({
+  publicTemplate,
+  internalNoteTemplate,
+  ...rule
+}: RuleConfig): RuleConfig => ({
+  ...rule,
+  ...(publicTemplate?.trim() ? { publicTemplate } : {}),
+  ...(internalNoteTemplate?.trim() ? { internalNoteTemplate } : {}),
+});
+
 export const DEFAULT_PUBLIC_COMMENT_TEMPLATE =
   'Moderator notice: this content violates {ruleLabel}. {actionEffect} Target: {targetPermalink}';
 

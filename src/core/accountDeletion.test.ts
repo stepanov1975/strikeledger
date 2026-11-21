@@ -382,11 +382,13 @@ describe('account deletion checker', () => {
     await seedEntry(store, second);
 
     let clock = 0;
-    const readEntry = repo.getLedgerEntry.bind(repo);
-    vi.spyOn(repo, 'getLedgerEntry').mockImplementationOnce(async (entryId) => {
-      const entry = await readEntry(entryId);
-      clock = 1_000;
-      return entry;
+    const read = store.get.bind(store);
+    vi.spyOn(store, 'get').mockImplementation(async (key) => {
+      const raw = await read(key);
+      if (key === `ledger_entry:${first.entryId}`) {
+        clock = 1_000;
+      }
+      return raw;
     });
     const runCheck = (hoursLater: number) => runAccountDeletionCheck({
       ledgerRepository: repo,
@@ -401,7 +403,7 @@ describe('account deletion checker', () => {
       deletedUsers: 0,
       stoppedEarly: true,
     });
-    await expect(readEntry(second.entryId)).resolves.toEqual(second);
+    await expect(repo.getLedgerEntry(second.entryId)).resolves.toEqual(second);
     await expect(runCheck(49)).resolves.toMatchObject({ deletedEntries: 1, deletedUsers: 1 });
   });
 

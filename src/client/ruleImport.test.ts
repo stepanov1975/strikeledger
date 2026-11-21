@@ -82,14 +82,35 @@ describe('mergeImportedRules', () => {
     ).toEqual([{ ...exact, label: incoming.label }, legacy]);
   });
 
-  it('limits the legacy fallback to previously numbered labels', () => {
-    const numbered = configRule('rule-3', 'Rule 3 - + only');
-    const local = configRule('rule-4', '+ only');
+  it.each<RuleImportMode>(['add-missing', 'replace', 'sync-labels-order'])(
+    'requires confirmation before associating a legacy label in %s mode',
+    (mode) => {
+      const saved = { ...matchingRule, label: 'Rule 1 - Complaints' };
+      const incoming = redditRule('rule-1', '123 complaints', 'Rule 1 - 123 complaints');
+
+      expect(() => mergeImportedRules([saved], [incoming], mode)).toThrow(
+        'Resolve the ambiguous rule name'
+      );
+    }
+  );
+
+  it('preserves the existing rule ID and overrides after a moderator confirms the name', () => {
     const incoming = redditRule('rule-1', '18+ only', 'Rule 1 - 18+ only');
+    const confirmed = { ...matchingRule, label: '18+ only' };
 
     expect(
-      mergeImportedRules([local, numbered], [incoming], 'sync-labels-order')
-    ).toEqual([{ ...numbered, label: incoming.label }, local]);
+      mergeImportedRules([confirmed], [incoming], 'sync-labels-order')
+    ).toEqual([{ ...confirmed, label: incoming.label }]);
+  });
+
+  it('does not treat a custom, unnumbered label as a legacy import', () => {
+    const local = configRule('rule-2', '+ only');
+    const incoming = redditRule('rule-1', '18+ only', 'Rule 1 - 18+ only');
+
+    expect(mergeImportedRules([local], [incoming], 'add-missing')).toEqual([
+      local,
+      configRule('rule-1', incoming.label),
+    ]);
   });
 
   it.each<[string, RuleConfig[], ImportedRedditRule[]]>([

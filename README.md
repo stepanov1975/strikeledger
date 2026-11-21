@@ -66,7 +66,7 @@ Import modes:
 | Sync labels and order | You want matching existing rules to use the imported labels and order while preserving their existing custom settings. |
 
 After applying an import preview, click `Save admin changes` to make the changes active.
-The importer matches rules by name regardless of their list position. Review renamed rules and resolve duplicate names before saving the import.
+The importer matches rules by name regardless of their list position. If an older label could refer to a different Reddit rule, the import preview asks you to resolve the name. Edit the existing label to match if it is the same rule, or add a separate rule with the Reddit name if it is different.
 
 ### Rules JSON Import And Export
 
@@ -193,7 +193,7 @@ If a reversal was saved before delivery began, History offers `Finish reversal` 
 
 ## Manual Recalculation
 
-Moderators with full settings access can recalculate a user's active total from Admin. Enter a username or `id:t2_*` user key, then click `Recalculate`. Username input resolves the live Reddit user first. Recalculation rebuilds the cached active total from the ID-keyed ledger and current decay settings.
+Moderators with full settings access can recalculate a user's active total from Admin. Enter a username or `id:t2_*` user key, then click `Recalculate`. Username input resolves the live Reddit user first. An exact Reddit ID can find a retained ledger even if the profile is unavailable. Recalculation rebuilds the cached active total from the ID-keyed ledger and current decay settings.
 
 ## Admin Maintenance
 

@@ -1,6 +1,7 @@
 import { canonicalJson, sha256Hex } from './canonicalJson';
 import {
   DEFAULT_CONFIG,
+  normalizeRuleTemplates,
   validateConfig,
   type ConfigValidationIssue,
 } from './config';
@@ -128,7 +129,8 @@ export class ConfigRepository {
         );
       }
 
-      return storedConfig as StrikeLedgerConfig;
+      const config = storedConfig as StrikeLedgerConfig;
+      return { ...config, rules: config.rules.map(normalizeRuleTemplates) };
     }
 
     return toRedisOwnedConfig(DEFAULT_CONFIG);
@@ -158,23 +160,25 @@ export class ConfigRepository {
           };
         }
 
-        const nextConfig = toRedisOwnedConfig({
+        const candidate = toRedisOwnedConfig({
           ...request.nextConfig,
           revision: currentConfig.revision + 1,
         });
-        const effectiveNextConfig = applyNativeSettings(
-          nextConfig,
+        const effectiveCandidate = applyNativeSettings(
+          candidate,
           nativeSettings
         );
-        const validationIssues = validateConfig(effectiveNextConfig);
+        const validationIssues = validateConfig(effectiveCandidate);
         const issues =
           validationIssues.length > 0
             ? validationIssues
-            : validateRuleIdImmutability(currentConfig, nextConfig);
+            : validateRuleIdImmutability(currentConfig, candidate);
         if (issues.length > 0) {
           return { status: 'invalid', issues };
         }
 
+        const rules = candidate.rules.map(normalizeRuleTemplates);
+        const nextConfig = { ...candidate, rules };
         const beforeConfig = canonicalJson(currentConfig);
         const afterConfig = canonicalJson(nextConfig);
         // The separator puts current keys after legacy keys at the same score.
@@ -208,7 +212,11 @@ export class ConfigRepository {
           score: request.timestampMs,
         });
 
-        return { status: 'saved', config: effectiveNextConfig, audit };
+        return {
+          status: 'saved',
+          config: { ...effectiveCandidate, rules },
+          audit,
+        };
       }
     );
 

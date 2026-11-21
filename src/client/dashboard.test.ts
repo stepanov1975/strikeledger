@@ -190,6 +190,15 @@ describe('dashboard startup', () => {
       document.querySelector<HTMLSelectElement>('.rule-import-preview select')!.value = mode;
       buttonByText('Apply import preview').click();
 
+      expect(document.querySelector('.rule-import-preview .error')?.textContent)
+        .toContain('Resolve the ambiguous rule name');
+      const legacyLabel = document.querySelectorAll<HTMLInputElement>(
+        '[data-rule-field="label"]'
+      )[2]!;
+      expect(legacyLabel.value).toBe('Rule 3 - + only');
+      legacyLabel.value = 'Rule 3 - 18+ only';
+      buttonByText('Apply import preview').click();
+
       const rows = Array.from(document.querySelectorAll('[data-rule-row]'));
       expect(
         rows.map((row) =>
@@ -202,7 +211,7 @@ describe('dashboard startup', () => {
           ? [
               ['rule-1', 'Rule 1 - Harassment', '9'],
               ['rule-2', 'Rule 2 - Spam', '2'],
-              ['rule-3', 'Rule 3 - + only', '3'],
+              ['rule-3', 'Rule 3 - 18+ only', '3'],
               ['rule-4', 'Rule 4 - 21+ only', '4'],
             ]
           : [

@@ -45,44 +45,36 @@ export const mergeImportedRules = (
       .trim()
       .replace(/\s+/g, ' ')
       .toLowerCase();
-    return { rule, name, legacyName, exact: rulesByName.get(name) ?? [] };
+    return { rule, name, legacyName };
   });
-  const exactMatches = new Set(incoming.flatMap(({ exact }) => exact));
   const importedNames = new Set<string>();
   const matched = new Set<RuleConfig>();
-  const merged = incoming.flatMap(({ rule, name, legacyName, exact }) => {
-    const legacyCandidates = legacyName
-      ? (rulesByName.get(legacyName) ?? [])
-      : currentRules;
-    const legacyLabel = legacyName ? /^rule\s+\d+\s+-\s+/i : /^rule\s+\d+$/i;
-    const legacy =
-      exact.length === 0 && legacyName !== name
-        ? legacyCandidates.filter(({ label }) => legacyLabel.test(label.trim()))
-        : [];
-    const matches = exact.length ? exact : legacy;
-    const ambiguousLegacy =
-      legacy.length > 0 &&
-      (!legacyName ||
-        legacy.some((existing) => exactMatches.has(existing)) ||
-        incoming.some(
-          (other) =>
-            other.rule !== rule &&
-            other.exact.length === 0 &&
-            other.legacyName === legacyName
-        ));
-    if (
-      !name ||
-      importedNames.has(name) ||
-      matches.length > 1 ||
-      ambiguousLegacy
-    ) {
+  const merged = incoming.flatMap(({ rule, name, legacyName }) => {
+    const exact = rulesByName.get(name) ?? [];
+    if (!name || importedNames.has(name) || exact.length > 1) {
       throw new Error(
         `Resolve the ambiguous rule name "${rule.label}" before importing.`
       );
     }
+
+    // Both legacy and current imports use numbered labels, so an apparent
+    // legacy match is evidence for review rather than a confirmed identity.
+    const legacyCandidates = legacyName
+      ? (rulesByName.get(legacyName) ?? [])
+      : currentRules;
+    const legacyLabel = legacyName ? /^rule\s+\d+\s+-\s+/i : /^rule\s+\d+$/i;
+    if (
+      exact.length === 0 &&
+      legacyName !== name &&
+      legacyCandidates.some(({ label }) => legacyLabel.test(label.trim()))
+    ) {
+      throw new Error(
+        `Resolve the ambiguous rule name "${rule.label}" before importing. Rename the existing rule to match the Reddit name if they are the same rule, or add a separate rule with that name if they are different.`
+      );
+    }
     importedNames.add(name);
 
-    const [existing] = matches;
+    const [existing] = exact;
     if (!existing) {
       if (mode === 'sync-labels-order') {
         return [];

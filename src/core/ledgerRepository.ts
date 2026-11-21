@@ -6,7 +6,11 @@ import type {
   StrikeLedgerConfig,
   TargetKind,
 } from './domain';
-import { SCHEMA_VERSION as CURRENT_SCHEMA_VERSION } from './domain';
+import {
+  EMPTY_SIDE_EFFECTS,
+  SCHEMA_VERSION as CURRENT_SCHEMA_VERSION,
+  STRIKE_ACTIONS,
+} from './domain';
 import {
   RETRY_WINDOW_MS,
   getDuplicateClaimKey,
@@ -15,6 +19,7 @@ import {
 import { logError } from './logging';
 import {
   isRedisTransactionConflictError,
+  RedisTransactionConflictError,
   type RedisStore,
   type ZMember,
 } from './redisStore';
@@ -255,19 +260,103 @@ type LedgerPageOptions = {
 const parseJson = <T>(raw: string | null): T | null =>
   raw === null ? null : (JSON.parse(raw) as T);
 
-const parseLedgerEntry = (raw: string | null): LedgerEntry | null => {
-  const entry = parseJson<LedgerEntry>(raw);
-  if (!entry) {
-    return null;
+type StoredLedgerEntry =
+  | { status: 'missing' }
+  | { status: 'unreadable' }
+  | { status: 'unsupported'; version: number }
+  | { status: 'valid'; entry: LedgerEntry };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const sideEffectStatuses = [
+  'pending',
+  'skipped',
+  'succeeded',
+  'failed',
+  'unconfirmed',
+];
+const sideEffectFields = Object.keys(EMPTY_SIDE_EFFECTS);
+const ledgerStatuses = ['pending', 'succeeded', 'partial', 'reversed'];
+const ledgerTextFields = [
+  'subredditName',
+  'userId',
+  'username',
+  'userKey',
+  'targetId',
+  'targetPermalink',
+  'ruleId',
+  'ruleLabel',
+  'moderatorUsername',
+  'duplicateKey',
+  'moderatorRetryKey',
+  'formNonce',
+];
+
+const decodeLedgerEntry = (
+  raw: string | null,
+  entryId: string
+): StoredLedgerEntry => {
+  if (raw === null) {
+    return { status: 'missing' };
   }
 
-  if (entry.schemaVersion !== CURRENT_SCHEMA_VERSION) {
-    throw new Error(
-      `Unsupported StrikeLedger schema version ${entry.schemaVersion}.`
-    );
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { status: 'unreadable' };
+  }
+  if (!isRecord(value)) {
+    return { status: 'unreadable' };
+  }
+  if (
+    typeof value.schemaVersion === 'number' &&
+    value.schemaVersion !== CURRENT_SCHEMA_VERSION
+  ) {
+    return { status: 'unsupported', version: value.schemaVersion };
   }
 
-  return entry;
+  const { sideEffects } = value;
+  if (
+    value.schemaVersion !== CURRENT_SCHEMA_VERSION ||
+    value.entryId !== entryId ||
+    !ledgerTextFields.every((field) => typeof value[field] === 'string') ||
+    (value.targetKind !== 'post' && value.targetKind !== 'comment') ||
+    (value.targetPostId !== undefined && typeof value.targetPostId !== 'string') ||
+    !STRIKE_ACTIONS.some((action) => action === value.action) ||
+    !ledgerStatuses.some((status) => status === value.status) ||
+    typeof value.publicCommentOverrideUsed !== 'boolean' ||
+    !Number.isFinite(value.createdAtMs) ||
+    !Number.isSafeInteger(value.originalPoints) ||
+    (value.reversedAtMs !== undefined && !Number.isFinite(value.reversedAtMs)) ||
+    !isRecord(value.idempotencyInputs) ||
+    !isRecord(sideEffects) ||
+    !sideEffectFields.every((field) =>
+      sideEffectStatuses.some((status) => status === sideEffects[field])
+    )
+  ) {
+    return { status: 'unreadable' };
+  }
+
+  return { status: 'valid', entry: value as LedgerEntry };
+};
+
+const parseLedgerEntry = (
+  raw: string | null,
+  entryId: string
+): LedgerEntry | null => {
+  const result = decodeLedgerEntry(raw, entryId);
+  switch (result.status) {
+    case 'missing':
+      return null;
+    case 'valid':
+      return result.entry;
+    case 'unsupported':
+      throw new Error(`Unsupported StrikeLedger schema version ${result.version}.`);
+    case 'unreadable':
+      throw new Error('Stored StrikeLedger entry is invalid.');
+  }
 };
 
 const ledgerEntryKey = (entryId: string): string => `ledger_entry:${entryId}`;
@@ -292,8 +381,12 @@ const targetDeleteScrubRecordKey = (
 ): string => `target_delete_scrub:${targetKind}:${targetId}`;
 const targetDeletedKey = (targetId: string): string =>
   `target:${targetId}:deleted`;
+const targetHistoryVersionKey = (targetId: string): string =>
+  `target:${targetId}:history_version`;
 const LEDGER_READ_BATCH_SIZE = 100;
 const ACTIVE_TOTAL_RECALC_ATTEMPTS = 3;
+const TARGET_HISTORY_READ_ATTEMPTS = 3;
+const TARGET_HISTORY_VERSION_TTL_MS = 5 * 60 * 1000;
 const ACTIVE_TOTAL_CACHE_TTL_MS = 366 * MS_PER_DAY;
 const TARGET_DELETE_SCRUB_PAGE_SIZE = 200;
 // Keep the marker beyond the lifetime of any in-flight enforcement request.
@@ -548,7 +641,7 @@ export class LedgerRepository {
   }
 
   async getLedgerEntry(entryId: string): Promise<LedgerEntry | null> {
-    return parseLedgerEntry(await this.store.get(ledgerEntryKey(entryId)));
+    return parseLedgerEntry(await this.store.get(ledgerEntryKey(entryId)), entryId);
   }
 
   async updateLedgerEntrySideEffects(
@@ -682,7 +775,7 @@ export class LedgerRepository {
       entryIds.slice(0, limit),
       (raw, entryId) => {
         try {
-          return parseLedgerEntry(raw);
+          return parseLedgerEntry(raw, entryId);
         } catch {
           logError('ledger.account_deletion.notice_entry_unreadable', { entryId });
           return null;
@@ -690,10 +783,9 @@ export class LedgerRepository {
       }
     );
     const noticeIds = new Set<string>();
-    for (const [index, entry] of entries.entries()) {
+    for (const entry of entries) {
       if (
         !entry ||
-        entry.entryId !== entryIds[index] ||
         entry.userId !== userId ||
         entry.userKey !== userKey
       ) {
@@ -785,13 +877,44 @@ export class LedgerRepository {
     pageSize: number,
     subredditName: string
   ): Promise<LedgerPage> {
+    if ('userKey' in scope) {
+      return this.readHistoryPage(
+        offset,
+        pageSize,
+        subredditName,
+        (rank, size) => this.getUserLedgerPageSlots(scope.userKey, rank, size)
+      );
+    }
+
+    // Both indexes contribute to the offset. Retry if their membership
+    // changes between the partition lookup and the last read.
+    const versionKey = targetHistoryVersionKey(scope.targetId);
+    for (let attempt = 0; attempt < TARGET_HISTORY_READ_ATTEMPTS; attempt += 1) {
+      const version = await this.store.get(versionKey);
+      const page = await this.readHistoryPage(
+        offset,
+        pageSize,
+        subredditName,
+        (rank, size) => this.getTargetLedgerPageSlots(scope.targetId, rank, size)
+      );
+      if ((await this.store.get(versionKey)) === version) {
+        return page;
+      }
+    }
+
+    throw new RedisTransactionConflictError();
+  }
+
+  private async readHistoryPage(
+    offset: number,
+    pageSize: number,
+    subredditName: string,
+    getPageSlots: (rank: number, size: number) => Promise<(LedgerEntry | null)[]>
+  ): Promise<LedgerPage> {
     const entries: LedgerEntry[] = [];
     // Advance by raw index rank so filtered rows cannot end pagination early.
     for (let rank = offset; ; rank += pageSize + 1) {
-      const page =
-        'userKey' in scope
-          ? await this.getUserLedgerPageSlots(scope.userKey, rank, pageSize + 1)
-          : await this.getTargetLedgerPageSlots(scope.targetId, rank, pageSize + 1);
+      const page = await getPageSlots(rank, pageSize + 1);
       for (const [index, entry] of page.entries()) {
         if (entry && isEntryForSubreddit(entry, subredditName)) {
           if (entries.length === pageSize) {
@@ -863,30 +986,11 @@ export class LedgerRepository {
       }
     }
 
-    // A scrub can only move a row to the second index, so read live rows first
-    // on the first page. A transferred row will appear in at least one read.
-    const [left, right] =
-      offset === 0
-        ? [await read(leftKey, 0, limit - 1), await read(rightKey, 0, limit - 1)]
-        : await Promise.all([
-            read(leftKey, leftStart, leftStart + limit - 1),
-            read(rightKey, rightStart, rightStart + limit - 1),
-          ]);
-    let liveRows = left;
-    if (offset === 0 && left.length > 0 && right.length > 0) {
-      const scrubbedIds = new Set(right.map(({ member }) => member));
-      if (left.some(({ member }) => scrubbedIds.has(member))) {
-        // Rows moved between the reads occupy just one raw rank. Keep the
-        // existing rank treatment for legacy rows still present in both.
-        const liveIds = new Set(
-          await this.store.zRange(leftKey, 0, limit - 1, { reverse: true })
-        );
-        liveRows = left.filter(
-          ({ member }) => !scrubbedIds.has(member) || liveIds.has(member)
-        );
-      }
-    }
-    const entryIds = [...liveRows, ...right]
+    const [left, right] = await Promise.all([
+      read(leftKey, leftStart, leftStart + limit - 1),
+      read(rightKey, rightStart, rightStart + limit - 1),
+    ]);
+    const entryIds = [...left, ...right]
       .sort(compareIndexedEntries)
       .slice(0, limit)
       .map(({ member }) => member);
@@ -1241,6 +1345,20 @@ export class LedgerRepository {
     });
   }
 
+  private async readLedgerEntryForCleanup(
+    entryId: string
+  ): Promise<StoredLedgerEntry> {
+    try {
+      return decodeLedgerEntry(
+        await this.store.get(ledgerEntryKey(entryId)),
+        entryId
+      );
+    } catch {
+      // A failed read cannot prove the index entry is safe to remove.
+      return { status: 'unreadable' };
+    }
+  }
+
   async cleanupLedger(
     request: CleanupLedgerRequest
   ): Promise<CleanupLedgerResult> {
@@ -1297,30 +1415,19 @@ export class LedgerRepository {
       }
 
       scanned += 1;
-      let raw = batch[batchOffset];
-      let entry: LedgerEntry | null = null;
-      let missing = false;
-      try {
-        // The Devvit SDK also reports blank strings as null in MGET.
-        if (raw === null) {
-          raw = await this.store.get(ledgerEntryKey(entryId));
-        }
-        missing = raw === null;
-        entry = parseLedgerEntry(raw ?? null);
-      } catch {
-        // Keep unreadable rows indexed and continue scanning the rest of the batch.
-      }
-      if (missing) {
+      // The Devvit SDK also reports blank strings as null in MGET.
+      const raw = batch[batchOffset];
+      const stored =
+        raw == null
+          ? await this.readLedgerEntryForCleanup(entryId)
+          : decodeLedgerEntry(raw, entryId);
+      if (stored.status === 'missing') {
         await this.store.zRem(ledgerIndexKey, [entryId]);
         removedFromPage += 1;
         continue;
       }
 
-      if (
-        !entry ||
-        entry.entryId !== entryId ||
-        typeof entry.subredditName !== 'string'
-      ) {
+      if (stored.status !== 'valid') {
         logError('ledger.cleanup.entry_unreadable', {
           entryId,
           subredditName: request.subredditName,
@@ -1328,6 +1435,7 @@ export class LedgerRepository {
         continue;
       }
 
+      const { entry } = stored;
       if (!isEntryForSubreddit(entry, request.subredditName)) {
         continue;
       }
@@ -1448,27 +1556,18 @@ export class LedgerRepository {
         break;
       }
       scanned += 1;
-      let entry: LedgerEntry | null = null;
-      let missing = false;
-      try {
-        entry = await this.getLedgerEntry(entryId);
-        missing =
-          entry === null &&
-          (await this.store.get(ledgerEntryKey(entryId))) === null;
-      } catch {
-        // The row is unverifiable. Preserve it and continue consuming the page.
-      }
-      if (missing) {
+      const stored = await this.readLedgerEntryForCleanup(entryId);
+      if (stored.status === 'missing') {
         await this.store.zRem(indexKey, [entryId]);
         removedFromPage += 1;
         continue;
       }
-      if (!entry || entry.entryId !== entryId || !belongsToUser(entry)) {
+      if (stored.status !== 'valid' || !belongsToUser(stored.entry)) {
         logError('ledger.account_deletion.entry_unverified', { entryId });
         continue;
       }
 
-      if (await this.deleteLedgerEntry(entry, belongsToUser)) {
+      if (await this.deleteLedgerEntry(stored.entry, belongsToUser)) {
         deleted += 1;
         removedFromPage += 1;
       }
@@ -2299,22 +2398,11 @@ export class LedgerRepository {
     return this.store.runTransaction(
       [ledgerEntryKey(entryId), ...sourceKeys, scrubbedKey],
       async (): Promise<MarkTargetDeletedEntryResult> => {
-        const raw = await this.store.get(ledgerEntryKey(entryId));
-        let entry: LedgerEntry | null = null;
-        try {
-          entry = parseLedgerEntry(raw);
-        } catch {
-          // Preserve the stored row and its source memberships for a later retry.
-        }
-        if (
-          raw !== null &&
-          (!entry ||
-            entry.entryId !== entryId ||
-            typeof entry.subredditName !== 'string' ||
-            typeof entry.targetId !== 'string' ||
-            (entry.targetKind !== 'post' && entry.targetKind !== 'comment') ||
-            !Number.isFinite(entry.createdAtMs))
-        ) {
+        const stored = decodeLedgerEntry(
+          await this.store.get(ledgerEntryKey(entryId)),
+          entryId
+        );
+        if (stored.status === 'unreadable' || stored.status === 'unsupported') {
           logError('ledger.target_delete_scrub.entry_unreadable', {
             entryId,
             targetId: request.targetId,
@@ -2325,10 +2413,12 @@ export class LedgerRepository {
           await this.store.zRem(key, [entryId]);
         }
 
-        if (!entry) {
+        await this.bumpTargetHistoryVersion(request.targetId);
+        if (stored.status === 'missing') {
           return 'missing';
         }
 
+        const { entry } = stored;
         if (!isEntryRelatedToDeletedTarget(entry, request)) {
           return 'unrelated';
         }
@@ -2355,6 +2445,10 @@ export class LedgerRepository {
             targetDeletedAtMs: request.deletedAtMs,
           } satisfies LedgerEntry)
         );
+        // A parent post scrub can also change a comment's stored permalink.
+        if (entry.targetId !== request.targetId) {
+          await this.bumpTargetHistoryVersion(entry.targetId);
+        }
         return 'updated';
       }
     );
@@ -2388,8 +2482,18 @@ export class LedgerRepository {
             member: entry.entryId,
             score: entry.createdAtMs,
           });
+          await this.bumpTargetHistoryVersion(entry.targetId);
         }
       }
+    );
+  }
+
+  private async bumpTargetHistoryVersion(targetId: string): Promise<void> {
+    // Readers only compare versions across a request, so idle targets need no key.
+    await this.store.set(
+      targetHistoryVersionKey(targetId),
+      crypto.randomUUID(),
+      { expiresAtMs: Date.now() + TARGET_HISTORY_VERSION_TTL_MS }
     );
   }
 
@@ -2413,6 +2517,7 @@ export class LedgerRepository {
     for (const key of getLedgerEntrySecondaryIndexKeys(request.entry)) {
       await this.store.zAdd(key, indexMember);
     }
+    await this.bumpTargetHistoryVersion(request.entry.targetId);
     await this.addTrackedUserIfMissing(
       request.entry.userId,
       request.entry.createdAtMs
@@ -2459,10 +2564,14 @@ export class LedgerRepository {
         scrubbedKey,
       ],
       async () => {
-        const currentEntry = parseLedgerEntry(await this.store.get(entryKey));
-        if (!currentEntry || !canDelete(currentEntry)) {
+        const stored = decodeLedgerEntry(
+          await this.store.get(entryKey),
+          entry.entryId
+        );
+        if (stored.status !== 'valid' || !canDelete(stored.entry)) {
           return false;
         }
+        const currentEntry = stored.entry;
 
         const currentUserKeys = getLedgerEntryUserKeys(currentEntry);
         const lastUserKeys = new Set<string>();
@@ -2496,6 +2605,7 @@ export class LedgerRepository {
           await this.store.zRem(key, [currentEntry.entryId]);
         }
         await this.store.zRem(scrubbedKey, [currentEntry.entryId]);
+        await this.bumpTargetHistoryVersion(currentEntry.targetId);
 
         if (claimedEntryId === currentEntry.entryId) {
           await this.store.del(duplicateClaimKey);

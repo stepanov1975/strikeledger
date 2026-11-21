@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-07-18T19:07:23.222Z",
+  "generatedAt": "2026-11-21T12:44:51.123Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1547,8 +1547,8 @@
       "layer": "core",
       "exports": [
         "AccountDeletionOptions",
-        "AccountDeletionRedditClient",
         "AccountDeletionRunResult",
+        "AccountState",
         "DEFAULT_ACCOUNT_DELETION_CHECK_INTERVAL_HOURS",
         "DEFAULT_ACCOUNT_DELETION_MAX_ENTRIES_PER_RUN",
         "DEFAULT_ACCOUNT_DELETION_MAX_ENTRIES_PER_USER",
@@ -2194,6 +2194,7 @@
       "kind": "module",
       "layer": "core",
       "exports": [
+        "confirmedAccountDeletionKey",
         "formNonceKey",
         "trackedUsersKey",
         "userFormNonceIndexKey",
@@ -2452,7 +2453,8 @@
         "src/core/devvitRedisStore.ts",
         "src/core/ledgerCleanup.ts",
         "src/core/ledgerRepository.ts",
-        "src/core/logging.ts"
+        "src/core/logging.ts",
+        "src/core/userIdentityIndexes.ts"
       ],
       "tests": [
         "src/routes/scheduler.test.ts"
@@ -4952,6 +4954,11 @@
     {
       "from": "src/routes/scheduler.ts",
       "to": "src/core/logging.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/scheduler.ts",
+      "to": "src/core/userIdentityIndexes.ts",
       "kind": "imports"
     },
     {

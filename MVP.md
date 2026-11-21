@@ -597,6 +597,7 @@ user:{userKey}:active_total
 user:{userKey}:ledger
 users:tracked
 target:{targetId}:entries
+target:{targetId}:scrubbed_entries
 post:{postId}:entries
 user:{userKey}:form_nonces
 user:{userKey}:view_contexts
@@ -612,6 +613,7 @@ duplicate:{targetId}:{action}:{ruleId}
 retry:{targetId}:{action}:{ruleId}:{moderatorUsername}:{bucket}
 target_delete_scrub:{targetKind}:{targetId}
 target_delete_scrub:pending
+account_deletion_confirmed:{userId}
 ```
 
 `ledger_entry:{entryId}` stores the full JSON ledger entry. `user:{userKey}:ledger` is a sorted set where the score is `createdAtMs` and the member is `entryId`. `users:tracked` is a sorted set of `t2_*` user IDs where the score is the last account-deletion check time or first ledger creation time. `target:{targetId}:entries` is a sorted set for target lookups. `post:{postId}:entries` lets post deletion scrub the post entry and indexed comment entries without scanning all ledger entries. `target_delete_scrub:{targetKind}:{targetId}` and `target_delete_scrub:pending` store bounded delete-scrub continuation state. `user:{userKey}:form_nonces` and `user:{userKey}:view_contexts` let account deletion cleanup remove short-lived author snapshots without scanning Redis. `config` stores Redis-owned rule configuration JSON. `user:{userKey}:active_total` and `user:{userKey}:post_score_summary` are rebuildable caches.
@@ -629,9 +631,9 @@ The active-total cache is rebuildable and must not be the reason durable ledger 
 
 Native Reddit mod notes are a secondary moderation trail, not the source of truth, because the app needs structured data for history, reversal, scoring, and settings audit.
 
-The app runs a scheduled account deletion check over `users:tracked`. For each due `t2_*` user ID, it calls Reddit by ID. If Reddit no longer resolves the user, the app deletes that user's ledger entries and related Redis indexes, including author-identifying fields such as user ID, username, profile/avatar/flair-like references if any are later added, active-total cache, consumed form nonces, and duplicate claims tied to those entries. Existing users have expired transient form/view context snapshots removed, then are marked checked by updating their `users:tracked` score if any tracked state remains.
+The app runs a scheduled account deletion check over `users:tracked`. It looks up each due `t2_*` account and, when the profile is unavailable, checks an existing warning or reversal Modmail notice for explicit deletion of the same participant ID. A missing profile can also indicate suspension. Unconfirmed accounts retain their ledger and are checked again. Both existing and unconfirmed accounts have expired form and view contexts removed. Confirmed deletions remove the ledger, user identifiers, active total, form nonces, view contexts, and related claims and indexes. A confirmation marker allows bounded deletion to resume across runs and is removed when cleanup finishes.
 
-The `onPostDelete` and `onCommentDelete` triggers are required Reddit compliance scrub paths. They must clear stored `targetPermalink` values and set `targetDeletedAtMs` for deleted target content while keeping the moderation audit entry. Post deletion must scrub both the post target and comment targets indexed under that post. Delete-trigger work must be bounded; if a deleted target has more indexed entries than the trigger page can scrub, the scheduled `targetDeleteScrub` task continues from saved cursor state. Do not remove these trigger registrations unless an equivalent compliance scrub path replaces them.
+The `onPostDelete` and `onCommentDelete` triggers clear stored `targetPermalink` values and set `targetDeletedAtMs` while preserving the moderation audit entry. Post deletion scrubs both the post and the comments indexed under it. Comment deletion moves processed rows to the scrubbed target index, which History also reads. Work is bounded and the scheduled `targetDeleteScrub` task continues any unfinished scrub. Keep these triggers or provide equivalent compliance coverage.
 
 Redis data is app-installation scoped. Cleanup deletes old reversed entries and old entries with no active points after the configured retention window; entries that still contribute active points are retained unless the account deletion check determines that the author account was deleted. Because bulk ledger export is not in MVP, launch documentation must warn moderators that uninstalling or reinstalling the app may remove or orphan ledger history unless Reddit provides a documented retention path.
 
@@ -810,7 +812,7 @@ Use `vitest` for unit, repository, and route tests.
 - Admin saves write audit records.
 - Moderators can recalculate cached active totals for a selected user.
 - Logged-in non-moderators can launch the expanded dashboard and view only their own limited dashboard with active total and compact history.
-- The scheduled account deletion check removes ledger records and author-identifying Redis indexes for deleted Reddit user IDs.
+- The scheduled account deletion check removes ledger records and author-identifying indexes after confirming deletion for the tracked Reddit user ID. An unavailable profile alone leaves the ledger intact.
 - No non-moderator can use enforcement, moderator History, Profile, reversal, Admin, rule import, cleanup, or manual recalculation actions.
 
 ## Product Decisions

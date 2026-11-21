@@ -44,6 +44,8 @@ StrikeLedger stores ledger history, active-total caches, settings, dashboard rec
 
 When Reddit deletion events are available, StrikeLedger is designed to scrub content-derived target permalinks for deleted posts or comments while preserving moderation audit metadata such as IDs, timestamps, rule/action information, moderator information, and point values.
 
+For an unavailable Reddit profile, StrikeLedger checks a recent warning or reversal Modmail notice for an account deletion confirmation. It reads the notice's participant ID and deletion status and does not store the conversation body as part of this check. A profile lookup failure alone does not remove the ledger.
+
 Uninstalling or reinstalling the app may remove or orphan stored app data, depending on Reddit and Devvit platform behavior.
 
 ## Security

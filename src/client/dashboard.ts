@@ -1190,7 +1190,11 @@ const collectRule = (row: HTMLElement): RuleConfig => {
 };
 
 const normalizeRuleMatchValue = (value: string): string =>
-  value.trim().replace(/\s+/g, ' ').toLowerCase();
+  value
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/^rule \d+(?: - |$)/, '');
 
 const importedRuleToConfig = (rule: ImportedRedditRule): RuleConfig => ({
   id: rule.id,
@@ -1238,61 +1242,49 @@ const mergeImportedRules = (
   importedRules: ImportedRedditRule[],
   mode: RuleImportMode
 ): RuleConfig[] => {
-  const importedConfigs = importedRules.map(importedRuleToConfig);
-  const currentById = new Map(
-    currentRules.map((rule) => [normalizeRuleMatchValue(rule.id), rule])
-  );
-  const currentByLabel = new Map(
-    currentRules.map((rule) => [normalizeRuleMatchValue(rule.label), rule])
-  );
-
-  if (mode === 'replace') {
-    const usedIds = buildUsedRuleIds(currentRules);
-    const matched = new Set<RuleConfig>();
-    const replacementRules = importedConfigs.map((importedRule) => {
-      const existing =
-        currentById.get(normalizeRuleMatchValue(importedRule.id)) ??
-        currentByLabel.get(normalizeRuleMatchValue(importedRule.label));
-      if (!existing) {
-        return withAvailableRuleId(importedRule, usedIds);
-      }
-
-      matched.add(existing);
-      return { ...existing, label: importedRule.label, enabled: true };
-    });
-    const disabledCurrentRules = currentRules
-      .filter((rule) => !matched.has(rule))
-      .map((rule) => ({ ...rule, enabled: false }));
-
-    return [...replacementRules, ...disabledCurrentRules];
-  }
-
-  if (mode === 'sync-labels-order') {
-    const matched = new Set<RuleConfig>();
-    const synced = importedConfigs.flatMap((importedRule) => {
-      const existing =
-        currentById.get(normalizeRuleMatchValue(importedRule.id)) ??
-        currentByLabel.get(normalizeRuleMatchValue(importedRule.label));
-      if (!existing) {
-        return [];
-      }
-
-      matched.add(existing);
-      return [{ ...existing, label: importedRule.label }];
-    });
-
-    return [...synced, ...currentRules.filter((rule) => !matched.has(rule))];
-  }
-
-  const existingLabels = new Set(
-    currentRules.map((rule) => normalizeRuleMatchValue(rule.label))
-  );
   const usedIds = buildUsedRuleIds(currentRules);
-  const newRules = importedConfigs
-    .filter((rule) => !existingLabels.has(normalizeRuleMatchValue(rule.label)))
-    .map((rule) => withAvailableRuleId(rule, usedIds));
+  const importedNames = new Set<string>();
+  const matched = new Set<RuleConfig>();
+  const merged = importedRules.flatMap((rule) => {
+    const name = normalizeRuleMatchValue(rule.label);
+    const matches = currentRules.filter(
+      (existing) => normalizeRuleMatchValue(existing.label) === name
+    );
+    if (!name || importedNames.has(name) || matches.length > 1) {
+      throw new Error(
+        `Resolve the ambiguous rule name "${rule.label}" before importing.`
+      );
+    }
+    importedNames.add(name);
 
-  return [...currentRules, ...newRules];
+    const [existing] = matches;
+    if (!existing) {
+      return mode === 'sync-labels-order'
+        ? []
+        : [withAvailableRuleId(importedRuleToConfig(rule), usedIds)];
+    }
+    matched.add(existing);
+    return mode === 'add-missing'
+      ? []
+      : [
+          {
+            ...existing,
+            label: rule.label,
+            enabled: mode === 'replace' || existing.enabled,
+          },
+        ];
+  });
+
+  if (mode === 'add-missing') {
+    return [...currentRules, ...merged];
+  }
+  const unmatched = currentRules.filter((rule) => !matched.has(rule));
+  return [
+    ...merged,
+    ...(mode === 'replace'
+      ? unmatched.map((rule) => ({ ...rule, enabled: false }))
+      : unmatched),
+  ];
 };
 
 const replaceRuleEditors = (
@@ -1338,13 +1330,26 @@ const buildRuleImportSection = (
 
       const apply = create('button', 'load-more', 'Apply import preview');
       apply.type = 'button';
+      const status = create('div');
       apply.addEventListener('click', () => {
         const currentRules = getCurrentRuleEditors(rulesList);
-        const nextRules = mergeImportedRules(
-          currentRules,
-          response.rules,
-          modeSelect.value as RuleImportMode
-        );
+        let nextRules: RuleConfig[];
+        try {
+          nextRules = mergeImportedRules(
+            currentRules,
+            response.rules,
+            modeSelect.value as RuleImportMode
+          );
+        } catch (error) {
+          status.replaceChildren(
+            create(
+              'div',
+              'error',
+              error instanceof Error ? error.message : 'Unable to apply Reddit rules.'
+            )
+          );
+          return;
+        }
         replaceRuleEditors(rulesList, nextRules, config);
         preview.replaceChildren(
           create(
@@ -1360,7 +1365,8 @@ const buildRuleImportSection = (
       preview.replaceChildren(
         renderImportedRulesTable(response.rules),
         modeLabel,
-        actions
+        actions,
+        status
       );
     } catch (error) {
       preview.replaceChildren(

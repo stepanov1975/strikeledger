@@ -1192,6 +1192,69 @@ describe('LedgerRepository', () => {
     ).resolves.not.toBeNull();
   });
 
+  it('preserves paginated target History across comment scrub pages', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't1_deleted';
+    const deletedAtMs = nowMs + 1;
+    for (const entryId of ['entry-1', 'entry-2']) {
+      await seedEntry(
+        store,
+        buildEntry({ entryId, targetId, targetKind: 'comment' })
+      );
+    }
+    await repo.markTargetDeleted({
+      targetId,
+      targetKind: 'comment',
+      subredditName: 'testsub',
+      deletedAtMs,
+      maxEntries: 1,
+    });
+    await expect(repo.getTargetLedgerPage(targetId, 0, 2, 'testsub'))
+      .resolves.toHaveLength(2);
+
+    await expect(repo.continueTargetDeletedScrub({
+      nowMs,
+      maxTargets: 1,
+      maxEntriesPerTarget: 1,
+    })).resolves.toMatchObject({ updated: 1, remainingTargets: 0 });
+    for (const [offset, entryId] of ['entry-2', 'entry-1'].entries()) {
+      await expect(repo.getTargetLedgerPage(targetId, offset, 1, 'testsub'))
+        .resolves.toMatchObject([{ entryId, targetPermalink: '', targetDeletedAtMs: deletedAtMs }]);
+    }
+    await repo.cleanupLedger({
+      config: DEFAULT_CONFIG,
+      maxEntries: 10,
+      nowMs: nowMs + 400 * MS_PER_DAY,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    });
+    await expect(store.zRange('target:t1_deleted:scrubbed_entries', 0, -1))
+      .resolves.toEqual([]);
+  });
+
+  it('restores the target History index for comments scrubbed by older versions', async () => {
+    const { repo, store } = createRepo();
+    const entry = buildEntry({
+      targetId: 't1_deleted',
+      targetKind: 'comment',
+      targetPermalink: '',
+      targetDeletedAtMs: nowMs,
+    });
+    await seedEntry(store, entry);
+    await store.zRem('target:t1_deleted:entries', [entry.entryId]);
+
+    await repo.cleanupLedger({
+      config: DEFAULT_CONFIG,
+      maxEntries: 10,
+      nowMs,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    });
+
+    await expect(repo.getTargetLedgerPage(entry.targetId, 0, 25, 'testsub'))
+      .resolves.toEqual([entry]);
+  });
+
   it('continues deleted-target scrub from the saved cursor', async () => {
     const { repo, store } = createRepo();
     const deletedAtMs = nowMs + 1;
@@ -1747,6 +1810,27 @@ describe('LedgerRepository', () => {
     await expect(
       store.zRange('target:t3_target:entries', 0, -1)
     ).resolves.toEqual([]);
+  });
+
+  it('tracks users with live form or view context indexes after ledger retention', async () => {
+    const { repo, store } = createRepo();
+    await seedEntry(store, buildEntry({ createdAtMs: nowMs - 400 * MS_PER_DAY }));
+    await repo.saveFormNonce(buildNonce());
+    const dashboardRepo = new DashboardRepository(store);
+    await dashboardRepo.saveViewContext(buildViewContext());
+
+    await repo.cleanupLedger({
+      config: DEFAULT_CONFIG,
+      maxEntries: 10,
+      nowMs,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    });
+
+    await expect(store.zRange('users:tracked', 0, -1)).resolves.toEqual(['t2_user']);
+    await expect(repo.cleanupTrackedUserTransientIdentity('t2_user', nowMs + 20 * 60_000, 10))
+      .resolves.toEqual({ scanned: 2, remaining: 0 });
+    await expect(store.zRange('users:tracked', 0, -1)).resolves.toEqual([]);
   });
 
   it('advances cleanup past old active entries', async () => {

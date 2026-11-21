@@ -1,6 +1,6 @@
 # StrikeLedger User Manual
 
-App version: `1.3.4`
+App version: `1.3.5`
 
 StrikeLedger helps moderators record rule violations in a durable warning ledger. It adds moderator menu actions for warnings, removal warnings, NSFW warnings, history, profile, and settings. The app records what happened, calculates active warning totals with decay, and keeps a reversible audit trail for future moderator review.
 
@@ -66,6 +66,7 @@ Import modes:
 | Sync labels and order | You want matching existing rules to use the imported labels and order while preserving their existing custom settings. |
 
 After applying an import preview, click `Save admin changes` to make the changes active.
+The importer matches rules by name regardless of their list position. Review renamed rules and resolve duplicate names before saving the import.
 
 ### Rules JSON Import And Export
 
@@ -217,7 +218,7 @@ StrikeLedger stores ledger history, active-total caches, dashboard records, and 
 
 The app runs an hourly cleanup job. Cleanup deletes old reversed entries and old entries that have no active points; entries that still contribute active points are kept. The default cleanup retention window is 365 days, and Admin users can run the same cleanup from the dashboard.
 
-The app also runs an hourly account deletion check. When Reddit no longer resolves a stored Reddit user ID, StrikeLedger removes that user's ledger records, active-total cache, and related author-identifying stored data.
+The app runs an hourly account deletion check. If a Reddit profile is unavailable, StrikeLedger checks a recent warning or reversal Modmail notice for Reddit's deletion status. It removes the user's ledger and identifying data when the notice confirms deletion for the same account. If the check cannot confirm deletion, the records remain subject to normal retention.
 
 Reddit delete-event triggers are also part of the compliance path. `onPostDelete` and `onCommentDelete` scrub stored target permalinks because Reddit permalinks can include author-identifying or content-derived URL text. They keep the moderation audit entry but clear the permalink and record when the target was deleted.
 
@@ -232,6 +233,13 @@ Uninstalling or reinstalling the app may remove or orphan stored data. Treat uni
 - Recalculate totals after major decay setting changes if you need a fresh cached value immediately.
 
 ## Change History
+
+### 1.3.5 - 2026-11-21
+
+- Preserved rule IDs and point overrides when importing reordered Reddit rules.
+- Fixed concurrent Admin saves and preserved target History after comment deletion.
+- Added confirmation before account deletion cleanup and fixed tracking for short-lived form and view context records.
+- Updated Devvit and dependencies used for builds and uploads.
 
 ### 1.3.4 - 2026-07-19
 

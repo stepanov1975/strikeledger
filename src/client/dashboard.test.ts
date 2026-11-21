@@ -132,6 +132,52 @@ describe('dashboard startup', () => {
     document.body.innerHTML = '<div id="app"></div>';
   });
 
+  it.each(['replace', 'sync-labels-order'])(
+    'preserves rule IDs and point overrides when Reddit reorders rules in %s mode',
+    async (mode) => {
+      devvitClient.mode = 'expanded';
+      const rules = [
+        { id: 'rule-1', label: 'Rule 1 - Harassment', enabled: true, pointOverrides: { warn: 9 } },
+        { id: 'rule-2', label: 'Rule 2 - Spam', enabled: true, pointOverrides: { warn: 2 } },
+      ];
+      vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+        switch (String(input)) {
+          case '/api/bootstrap':
+            return jsonResponse(expandedBootstrap('settings'));
+          case '/api/settings/reddit-rules':
+            return jsonResponse({
+              rules: [
+                { id: 'rule-1', label: 'Rule 1 - Spam', redditShortName: 'Spam' },
+                { id: 'rule-2', label: 'Rule 2 - Harassment', redditShortName: 'Harassment' },
+              ],
+            });
+          default:
+            return jsonResponse({
+              ...settingsResponse,
+              canManage: true,
+              config: { ...settingsResponse.config, rules },
+            });
+        }
+      }));
+      await import('./dashboard');
+      await waitFor(() => buttonByText('Import from Reddit rules'));
+      buttonByText('Import from Reddit rules').click();
+      await waitFor(() => buttonByText('Apply import preview'));
+      document.querySelector<HTMLSelectElement>('.rule-import-preview select')!.value = mode;
+      buttonByText('Apply import preview').click();
+
+      const rows = Array.from(document.querySelectorAll('[data-rule-row]'));
+      expect(rows.map((row) =>
+        ['id', 'label', 'point-warn'].map((key) =>
+          row.querySelector<HTMLInputElement>(`[data-rule-field="${key}"]`)?.value
+        )
+      )).toEqual([
+        ['rule-2', 'Rule 1 - Spam', '2'],
+        ['rule-1', 'Rule 2 - Harassment', '9'],
+      ]);
+    }
+  );
+
   it('reuses the in-flight expanded bootstrap request for duplicate expanded callbacks', async () => {
     devvitClient.mode = 'expanded';
     const bootstrap = deferred<Response>();

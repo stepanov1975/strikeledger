@@ -2,10 +2,14 @@ import { Hono } from 'hono';
 import { reddit, redis, settings } from '@devvit/web/server';
 import type { TaskRequest, TaskResponse } from '@devvit/web/server';
 import { ConfigRepository } from '../core/configRepository';
-import { runAccountDeletionCheck } from '../core/accountDeletion';
+import {
+  runAccountDeletionCheck,
+  type AccountState,
+} from '../core/accountDeletion';
 import { DevvitRedisStore } from '../core/devvitRedisStore';
 import { runLedgerCleanup } from '../core/ledgerCleanup';
 import { LedgerRepository } from '../core/ledgerRepository';
+import { confirmedAccountDeletionKey } from '../core/userIdentityIndexes';
 import { logInfo } from '../core/logging';
 
 export const schedulerRoutes = new Hono();
@@ -108,10 +112,53 @@ schedulerRoutes.post('/account-deletion-check', async (c) => {
       : {};
 
   const store = new DevvitRedisStore(redis);
+  const ledgerRepository = new LedgerRepository(store);
   const result = await runAccountDeletionCheck({
-    ledgerRepository: new LedgerRepository(store),
-    reddit: {
-      getUserById: (userId) => reddit.getUserById(userId as `t2_${string}`),
+    ledgerRepository,
+    getAccountState: async (userId): Promise<AccountState> => {
+      const confirmationKey = confirmedAccountDeletionKey(userId);
+      if (await store.get(confirmationKey)) {
+        return 'deleted';
+      }
+      try {
+        if (await reddit.getUserById(userId as `t2_${string}`)) {
+          return 'existing';
+        }
+      } catch (error) {
+        if (!(error instanceof Error && error.message.includes('404 Not Found'))) {
+          throw error;
+        }
+      }
+
+      const entries = await ledgerRepository.getUserLedgerPage(
+        `id:${userId}`,
+        0,
+        25
+      );
+      const noticeId = entries
+        .filter((entry) => entry.userId === userId)
+        .map((entry) => entry.userNoticeId ?? entry.reversalUserNoticeId)
+        .find(Boolean);
+      if (!noticeId) {
+        return 'unconfirmed';
+      }
+      const { conversation } = await reddit.modMail.getConversation({
+        conversationId: noticeId,
+        markRead: false,
+      });
+      const participant = conversation?.participant;
+      // The SDK type says T2, but this response may contain the numeric proto ID.
+      const participantId: unknown = participant?.id;
+      const participantUserId =
+        typeof participantId === 'number' && Number.isSafeInteger(participantId)
+          ? `t2_${participantId.toString(36)}`
+          : participantId;
+      if (participant?.isDeleted !== true || participantUserId !== userId) {
+        return 'unconfirmed';
+      }
+
+      await store.set(confirmationKey, '1');
+      return 'deleted';
     },
     nowMs: Date.now(),
     payload,
@@ -125,6 +172,7 @@ schedulerRoutes.post('/account-deletion-check', async (c) => {
     maxRuntimeMs: result.maxRuntimeMs,
     checked: result.checked,
     existingUsers: result.existingUsers,
+    unconfirmedUsers: result.unconfirmedUsers,
     deletedUsers: result.deletedUsers,
     deletedEntries: result.deletedEntries,
     failedChecks: result.failedChecks,

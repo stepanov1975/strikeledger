@@ -22,6 +22,7 @@ import {
   recalculateActiveTotal as calculateActiveTotalFromEntries,
 } from './scoring';
 import {
+  confirmedAccountDeletionKey,
   formNonceKey,
   trackedUsersKey,
   userFormNonceIndexKey,
@@ -166,11 +167,6 @@ export type CleanupTrackedUserTransientIdentityResult = {
   remaining: number;
 };
 
-type TransientIdentityCleanupResult = {
-  scanned: number;
-  remaining: number;
-};
-
 export type MarkTargetDeletedRequest = {
   targetId: string;
   targetKind: TargetKind;
@@ -252,6 +248,8 @@ const ledgerEntryKey = (entryId: string): string => `ledger_entry:${entryId}`;
 const userLedgerKey = (userKey: string): string => `user:${userKey}:ledger`;
 const targetEntriesKey = (targetId: string): string =>
   `target:${targetId}:entries`;
+const scrubbedCommentEntriesKey = (targetId: string): string =>
+  `target:${targetId}:scrubbed_entries`;
 const postEntriesKey = (postId: string): string => `post:${postId}:entries`;
 const activeTotalKey = (userKey: string): string =>
   `user:${userKey}:active_total`;
@@ -560,18 +558,33 @@ export class LedgerRepository {
     }
 
     const stop = limit < 0 ? -1 : offset + limit - 1;
+    const isComment = targetId.startsWith('t1_');
     const entryIds = await this.store.zRange(
       targetEntriesKey(targetId),
-      offset,
+      isComment ? 0 : offset,
       stop,
       { reverse: true }
     );
+    if (isComment) {
+      const scrubbedIds = await this.store.zRange(
+        scrubbedCommentEntriesKey(targetId),
+        0,
+        stop,
+        { reverse: true }
+      );
+      entryIds.push(...scrubbedIds);
+    }
     const entries = await Promise.all(
-      entryIds.map((entryId) => this.getLedgerEntry(entryId))
+      [...new Set(entryIds)].map((entryId) => this.getLedgerEntry(entryId))
     );
-    const existingEntries = entries.filter(
+    let existingEntries = entries.filter(
       (entry): entry is LedgerEntry => entry !== null
     );
+    if (isComment) {
+      existingEntries = existingEntries
+        .sort(compareEntriesNewestFirst)
+        .slice(offset, limit < 0 ? undefined : offset + limit);
+    }
 
     return subredditName === undefined
       ? existingEntries
@@ -948,19 +961,15 @@ export class LedgerRepository {
         continue;
       }
 
-      if (
-        getCleanupRetentionTimestampMs(entry) > cutoffMs ||
-        !isEntryForSubreddit(entry, request.subredditName)
-      ) {
+      if (!isEntryForSubreddit(entry, request.subredditName)) {
         continue;
       }
 
-      const activePoints = calculateActivePoints(
-        entry,
-        request.config,
-        request.nowMs
-      );
-      if (entry.status !== 'reversed' && activePoints > 0) {
+      if (
+        getCleanupRetentionTimestampMs(entry) > cutoffMs ||
+        calculateActivePoints(entry, request.config, request.nowMs) > 0
+      ) {
+        await this.restoreScrubbedCommentHistory(entry);
         continue;
       }
 
@@ -1001,10 +1010,7 @@ export class LedgerRepository {
     userId: string,
     checkedAtMs: number
   ): Promise<void> {
-    await this.store.zAdd(trackedUsersKey(), {
-      member: userId,
-      score: checkedAtMs,
-    });
+    await this.updateTrackedUserCheckScore(userId, checkedAtMs);
   }
 
   async markTrackedUserRetrySoon(
@@ -1012,9 +1018,22 @@ export class LedgerRepository {
     nowMs: number,
     minCheckIntervalMs: number
   ): Promise<void> {
-    await this.store.zAdd(trackedUsersKey(), {
-      member: userId,
-      score: nowMs - Math.max(0, minCheckIntervalMs) + 1,
+    await this.updateTrackedUserCheckScore(
+      userId,
+      nowMs - Math.max(0, minCheckIntervalMs) + 1
+    );
+  }
+
+  private async updateTrackedUserCheckScore(
+    userId: string,
+    score: number
+  ): Promise<void> {
+    const key = trackedUsersKey();
+    await this.store.runTransaction([key], async () => {
+      const currentScore = await this.store.zScore(key, userId);
+      if (currentScore !== null && currentScore < score) {
+        await this.store.zAdd(key, { member: userId, score });
+      }
     });
   }
 
@@ -1033,14 +1052,11 @@ export class LedgerRepository {
       return { scanned: 0, deleted: 0, remaining };
     }
 
-    const transientResult = await this.deleteTransientUserIdentity(
-      userKey,
-      max
-    );
-    const entryBudget = Math.max(0, max - transientResult.scanned);
+    const transientScanned = await this.deleteTransientUserIdentity(userKey, max);
+    const entryBudget = Math.max(0, max - transientScanned);
     if (entryBudget === 0) {
       return {
-        scanned: transientResult.scanned,
+        scanned: transientScanned,
         deleted: 0,
         remaining: await this.finalizeDeletedUserIfComplete(
           trimmedUserId,
@@ -1072,7 +1088,7 @@ export class LedgerRepository {
     );
 
     return {
-      scanned: transientResult.scanned + entryIds.length,
+      scanned: transientScanned + entryIds.length,
       deleted,
       remaining,
     };
@@ -1085,13 +1101,13 @@ export class LedgerRepository {
   ): Promise<CleanupTrackedUserTransientIdentityResult> {
     const trimmedUserId = userId.trim();
     const userKey = userKeyFromUserId(trimmedUserId);
-    const result = await this.deleteExpiredTransientUserIdentity(
+    const scanned = await this.deleteExpiredTransientUserIdentity(
       userKey,
       nowMs,
       Math.max(0, maxItems)
     );
     return {
-      scanned: result.scanned,
+      scanned,
       remaining: await this.finalizeDeletedUserIfComplete(
         trimmedUserId,
         userKey
@@ -1140,8 +1156,14 @@ export class LedgerRepository {
         break;
       }
 
-      processedEntryIds.push(entryId);
       const result = await this.markTargetDeletedEntry(entryId, request);
+      if (
+        request.targetKind === 'post' ||
+        result === 'missing' ||
+        result === 'unrelated'
+      ) {
+        processedEntryIds.push(entryId);
+      }
       if (result !== 'missing' && result !== 'unrelated') {
         scanned += 1;
       }
@@ -1689,7 +1711,7 @@ export class LedgerRepository {
   private async deleteTransientUserIdentity(
     userKey: string,
     maxItems: number
-  ): Promise<TransientIdentityCleanupResult> {
+  ): Promise<number> {
     const nonceIndexKey = userFormNonceIndexKey(userKey);
     const viewContextIndexKey = userViewContextIndexKey(userKey);
     let scanned = 0;
@@ -1713,19 +1735,14 @@ export class LedgerRepository {
     }
     scanned += viewContextTokens.length;
 
-    const remaining = await this.getTransientIdentityRemaining(userKey);
-    if (remaining === 0) {
-      await this.store.del(nonceIndexKey, viewContextIndexKey);
-    }
-
-    return { scanned, remaining };
+    return scanned;
   }
 
   private async deleteExpiredTransientUserIdentity(
     userKey: string,
     nowMs: number,
     maxItems: number
-  ): Promise<TransientIdentityCleanupResult> {
+  ): Promise<number> {
     const nonceIndexKey = userFormNonceIndexKey(userKey);
     const viewContextIndexKey = userViewContextIndexKey(userKey);
     let scanned = 0;
@@ -1757,12 +1774,7 @@ export class LedgerRepository {
     }
     scanned += viewContextTokens.length;
 
-    const remaining = await this.getTransientIdentityRemaining(userKey);
-    if (remaining === 0) {
-      await this.store.del(nonceIndexKey, viewContextIndexKey);
-    }
-
-    return { scanned, remaining };
+    return scanned;
   }
 
   private async getTransientIdentityRemaining(userKey: string): Promise<number> {
@@ -1788,17 +1800,28 @@ export class LedgerRepository {
     userId: string,
     userKey: string
   ): Promise<number> {
-    const remaining = await this.getUserCleanupRemaining(userKey);
-    if (remaining === 0 && userId) {
-      await this.store.del(
+    return this.store.runTransaction(
+      [
         userLedgerKey(userKey),
-        activeTotalKey(userKey),
-        userLedgerVersionKey(userKey)
-      );
-      await this.store.zRem(trackedUsersKey(), [userId]);
-    }
-
-    return remaining;
+        userFormNonceIndexKey(userKey),
+        userViewContextIndexKey(userKey),
+        trackedUsersKey(),
+        confirmedAccountDeletionKey(userId),
+      ],
+      async () => {
+        const remaining = await this.getUserCleanupRemaining(userKey);
+        if (remaining === 0 && userId) {
+          await this.store.del(
+            userLedgerKey(userKey),
+            activeTotalKey(userKey),
+            userLedgerVersionKey(userKey),
+            confirmedAccountDeletionKey(userId)
+          );
+          await this.store.zRem(trackedUsersKey(), [userId]);
+        }
+        return remaining;
+      }
+    );
   }
 
   private async saveTargetDeleteScrubContinuation(
@@ -1823,8 +1846,11 @@ export class LedgerRepository {
     entryId: string,
     request: MarkTargetDeletedRequest
   ): Promise<MarkTargetDeletedEntryResult> {
+    const sourceKey = targetEntriesKey(request.targetId);
+    const scrubbedKey = scrubbedCommentEntriesKey(request.targetId);
+    const isComment = request.targetKind === 'comment';
     return this.store.runTransaction(
-      [ledgerEntryKey(entryId)],
+      [ledgerEntryKey(entryId), ...(isComment ? [sourceKey, scrubbedKey] : [])],
       async (): Promise<MarkTargetDeletedEntryResult> => {
         const entry = await this.getLedgerEntry(entryId);
         if (!entry) {
@@ -1833,6 +1859,14 @@ export class LedgerRepository {
 
         if (!isEntryRelatedToDeletedTarget(entry, request)) {
           return 'unrelated';
+        }
+
+        if (isComment) {
+          await this.store.zAdd(scrubbedKey, {
+            member: entryId,
+            score: entry.createdAtMs,
+          });
+          await this.store.zRem(sourceKey, [entryId]);
         }
 
         if (
@@ -1851,6 +1885,31 @@ export class LedgerRepository {
           } satisfies LedgerEntry)
         );
         return 'updated';
+      }
+    );
+  }
+
+  private async restoreScrubbedCommentHistory(entry: LedgerEntry): Promise<void> {
+    if (entry.targetKind !== 'comment' || entry.targetDeletedAtMs === undefined) {
+      return;
+    }
+
+    // Older comment scrubs removed the only target lookup row.
+    const sourceKey = targetEntriesKey(entry.targetId);
+    const scrubbedKey = scrubbedCommentEntriesKey(entry.targetId);
+    await this.store.runTransaction(
+      [ledgerEntryKey(entry.entryId), sourceKey, scrubbedKey],
+      async () => {
+        if (
+          await this.getLedgerEntry(entry.entryId) &&
+          (await this.store.zScore(sourceKey, entry.entryId)) === null &&
+          (await this.store.zScore(scrubbedKey, entry.entryId)) === null
+        ) {
+          await this.store.zAdd(scrubbedKey, {
+            member: entry.entryId,
+            score: entry.createdAtMs,
+          });
+        }
       }
     );
   }
@@ -1922,6 +1981,10 @@ export class LedgerRepository {
     const userKeys = getLedgerEntryUserKeys(entry);
     const postIds = getLedgerEntryPostIds(entry);
     const targetKey = targetEntriesKey(entry.targetId);
+    const scrubbedKey =
+      entry.targetKind === 'comment'
+        ? scrubbedCommentEntriesKey(entry.targetId)
+        : null;
     const subredditLedgerKey = ledgerEntriesKey(entry.subredditName);
 
     await this.store.runTransaction(
@@ -1932,8 +1995,12 @@ export class LedgerRepository {
         retryClaimKey,
         trackedUsersKey(),
         ...userKeys.map(userLedgerKey),
+        userFormNonceIndexKey(entry.userKey),
+        userViewContextIndexKey(entry.userKey),
+        confirmedAccountDeletionKey(entry.userId),
         ...postIds.map(postEntriesKey),
         targetKey,
+        ...(scrubbedKey ? [scrubbedKey] : []),
         subredditLedgerKey,
       ],
       async () => {
@@ -1975,6 +2042,12 @@ export class LedgerRepository {
           subredditMembers[0] === currentEntry.entryId;
 
         const claimedEntryId = await this.store.get(duplicateClaimKey);
+        const removeTrackedUser =
+          lastUserKeys.has(currentEntry.userKey) &&
+          (await this.getTransientIdentityRemaining(currentEntry.userKey)) === 0 &&
+          (await this.store.get(
+            confirmedAccountDeletionKey(currentEntry.userId)
+          )) === null;
         await this.store.del(entryKey, formNonceKey(currentEntry.formNonce));
         for (const userKey of currentUserKeys) {
           if (lastUserKeys.has(userKey)) {
@@ -1993,6 +2066,9 @@ export class LedgerRepository {
           await this.store.zRem(targetEntriesKey(currentEntry.targetId), [
             currentEntry.entryId,
           ]);
+        }
+        if (scrubbedKey) {
+          await this.store.zRem(scrubbedKey, [currentEntry.entryId]);
         }
         for (const postId of currentPostIds) {
           if (lastPostIds.has(postId)) {
@@ -2015,7 +2091,7 @@ export class LedgerRepository {
           await this.store.del(duplicateClaimKey);
         }
         await this.store.del(getLedgerEntryRetryClaimKey(currentEntry));
-        if (lastUserKeys.has(currentEntry.userKey)) {
+        if (removeTrackedUser) {
           await this.store.zRem(trackedUsersKey(), [currentEntry.userId]);
         }
         await this.bumpUserLedgerVersions(

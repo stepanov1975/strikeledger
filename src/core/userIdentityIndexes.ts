@@ -10,3 +10,6 @@ export const userViewContextIndexKey = (userKey: string): string =>
   `user:${userKey}:view_contexts`;
 
 export const trackedUsersKey = (): string => 'users:tracked';
+
+export const confirmedAccountDeletionKey = (userId: string): string =>
+  `account_deletion_confirmed:${userId}`;

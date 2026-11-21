@@ -45,7 +45,7 @@ Native Devvit setting defaults in `devvit.json` are generated from the TypeScrip
 
 ## Devvit Triggers
 
-Account deletion cleanup is handled by the scheduled `accountDeletionCheck` task. New ledger entries must use `id:t2_*` user keys only and add the `t2_*` user ID to `users:tracked`; do not reintroduce username-derived `name:*` ledger keys. When Reddit no longer resolves a tracked user ID, the task deletes that user's ledger entries, active-total cache, and related author-identifying Redis indexes.
+The scheduled `accountDeletionCheck` task tracks `t2_*` IDs in `users:tracked`. New entries use `id:t2_*` ledger keys. An unavailable profile triggers a bounded search for a prior warning or reversal notice. The task removes author data only if Reddit Modmail identifies the same participant as deleted. An installation may have people with no usable notice, such as when private notices are disabled. Their account status stays unconfirmed and normal ledger retention still applies.
 
 `onPostDelete` and `onCommentDelete` are registered for Reddit compliance scrubbing. They clear stored `targetPermalink` values and set `targetDeletedAtMs` for deleted post/comment targets, including comments indexed under a deleted post. The trigger handles one bounded page and the scheduled `targetDeleteScrub` task drains any saved continuation so large deleted posts do not make trigger handling unbounded. These handlers must not be deleted unless another code path provides the same scrub behavior.
 

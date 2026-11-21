@@ -23,8 +23,8 @@ Scheduled cleanup and delete triggers keep stored moderation data bounded and sc
 ## Key Invariants
 
 - Cleanup must be bounded by count and runtime limits.
-- Account deletion cleanup removes ledger, active-total, and identifying index data for the tracked user ID.
-- Post/comment delete triggers scrub stored target permalinks and mark target deletion without deleting audit entries.
+- Account deletion cleanup requires a matching Modmail participant marked deleted before it removes ledger, active-total, and identifying index data.
+- Post and comment delete triggers scrub permalinks and preserve audit entries. Comment scrubbing moves target lookup rows into the scrubbed target index that History also reads.
 - Placeholder triggers are intentionally registered no-ops unless the platform contract changes.
 
 ## Targeted Checks

@@ -78,20 +78,20 @@ describe('account deletion checker', () => {
     });
   });
 
-  it('deletes all ledger records for missing users', async () => {
+  it('deletes all ledger records after confirmed account deletion', async () => {
     const store = new FakeRedisStore();
     const repo = new LedgerRepository(store);
     const entry = buildEntry();
     await seedEntry(store, entry);
     await store.set('form_nonce:nonce-1', JSON.stringify({ nonce: 'nonce-1' }));
     const reddit = {
-      getUserById: vi.fn(async () => undefined),
+      getAccountState: vi.fn(async () => 'deleted' as const),
     };
 
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: nowMs + 2 * 24 * 60 * 60 * 1000,
         payload: {
           checkIntervalHours: 24,
@@ -102,6 +102,7 @@ describe('account deletion checker', () => {
     ).resolves.toEqual({
       checked: 1,
       existingUsers: 0,
+      unconfirmedUsers: 0,
       deletedUsers: 1,
       deletedEntries: 1,
       failedChecks: 0,
@@ -113,7 +114,7 @@ describe('account deletion checker', () => {
       maxRuntimeMs: 10_000,
     });
 
-    expect(reddit.getUserById).toHaveBeenCalledWith('t2_user');
+    expect(reddit.getAccountState).toHaveBeenCalledWith('t2_user');
     await expect(repo.getLedgerEntry(entry.entryId)).resolves.toBeNull();
     await expect(
       store.zRange('post:t3_target:entries', 0, -1)
@@ -128,13 +129,13 @@ describe('account deletion checker', () => {
     const entry = buildEntry();
     await seedEntry(store, entry);
     const reddit = {
-      getUserById: vi.fn(async () => ({ id: 't2_user' })),
+      getAccountState: vi.fn(async () => 'existing' as const),
     };
 
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: nowMs + 2 * 24 * 60 * 60 * 1000,
         payload: {
           checkIntervalHours: 24,
@@ -161,7 +162,7 @@ describe('account deletion checker', () => {
     const store = new FakeRedisStore();
     const repo = new LedgerRepository(store);
     const reddit = {
-      getUserById: vi.fn(async () => ({ id: 't2_user' })),
+      getAccountState: vi.fn(async () => 'existing' as const),
     };
     await repo.saveFormNonce({
       nonce: 'expired-nonce',
@@ -181,7 +182,7 @@ describe('account deletion checker', () => {
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: store.nowMs,
         payload: {
           checkIntervalHours: 24,
@@ -209,7 +210,7 @@ describe('account deletion checker', () => {
     const store = new FakeRedisStore();
     const repo = new LedgerRepository(store);
     const reddit = {
-      getUserById: vi.fn(async () => ({ id: 't2_user' })),
+      getAccountState: vi.fn(async () => 'existing' as const),
     };
     for (const nonce of ['expired-nonce-1', 'expired-nonce-2']) {
       await repo.saveFormNonce({
@@ -231,7 +232,7 @@ describe('account deletion checker', () => {
 
     await runAccountDeletionCheck({
       ledgerRepository: repo,
-      reddit,
+      getAccountState: reddit.getAccountState,
       nowMs: firstRunMs,
       payload: {
         checkIntervalHours: 24,
@@ -250,7 +251,7 @@ describe('account deletion checker', () => {
     store.nowMs = firstRunMs + 1;
     await runAccountDeletionCheck({
       ledgerRepository: repo,
-      reddit,
+      getAccountState: reddit.getAccountState,
       nowMs: firstRunMs + 1,
       payload: {
         checkIntervalHours: 24,
@@ -286,13 +287,13 @@ describe('account deletion checker', () => {
     await seedEntry(store, first);
     await seedEntry(store, second);
     const reddit = {
-      getUserById: vi.fn(async () => undefined),
+      getAccountState: vi.fn(async () => 'deleted' as const),
     };
 
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: nowMs + 2 * 24 * 60 * 60 * 1000,
         payload: {
           checkIntervalHours: 24,
@@ -310,7 +311,7 @@ describe('account deletion checker', () => {
       maxEntriesPerRun: 1,
     });
 
-    expect(reddit.getUserById).toHaveBeenCalledTimes(1);
+    expect(reddit.getAccountState).toHaveBeenCalledTimes(1);
     await expect(repo.getLedgerEntry(first.entryId)).resolves.toBeNull();
     await expect(repo.getLedgerEntry(second.entryId)).resolves.toEqual(second);
     await expect(store.zRange('users:tracked', 0, -1)).resolves.toEqual([
@@ -339,7 +340,7 @@ describe('account deletion checker', () => {
     await seedEntry(store, first);
     await seedEntry(store, second);
     const reddit = {
-      getUserById: vi.fn(async () => undefined),
+      getAccountState: vi.fn(async () => 'deleted' as const),
     };
     const clock = [0, 0, 1_001, 1_001];
     const getNowMs = () => clock.shift() ?? 1_001;
@@ -347,7 +348,7 @@ describe('account deletion checker', () => {
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         getNowMs,
         nowMs: nowMs + 2 * 24 * 60 * 60 * 1000,
         payload: {
@@ -367,7 +368,7 @@ describe('account deletion checker', () => {
       stoppedEarly: true,
     });
 
-    expect(reddit.getUserById).toHaveBeenCalledTimes(1);
+    expect(reddit.getAccountState).toHaveBeenCalledTimes(1);
     await expect(repo.getLedgerEntry(first.entryId)).resolves.toBeNull();
     await expect(repo.getLedgerEntry(second.entryId)).resolves.toEqual(second);
   });
@@ -394,16 +395,16 @@ describe('account deletion checker', () => {
     await seedEntry(store, deleted);
     const runNowMs = nowMs + 2 * 24 * 60 * 60 * 1000;
     const reddit = {
-      getUserById: vi
+      getAccountState: vi
         .fn()
         .mockRejectedValueOnce(new Error('temporary reddit failure'))
-        .mockResolvedValueOnce(undefined),
+        .mockResolvedValueOnce('deleted'),
     };
 
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: runNowMs,
         payload: {
           checkIntervalHours: 24,
@@ -451,13 +452,13 @@ describe('account deletion checker', () => {
     const runNowMs = nowMs + 2 * 24 * 60 * 60 * 1000;
     const checkIntervalMs = 24 * 60 * 60 * 1000;
     const reddit = {
-      getUserById: vi.fn().mockRejectedValueOnce(new Error('reddit timeout')),
+      getAccountState: vi.fn().mockRejectedValueOnce(new Error('reddit timeout')),
     };
 
     await expect(
       runAccountDeletionCheck({
         ledgerRepository: repo,
-        reddit,
+        getAccountState: reddit.getAccountState,
         nowMs: runNowMs,
         payload: {
           checkIntervalHours: 24,

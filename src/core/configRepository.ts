@@ -137,9 +137,7 @@ export class ConfigRepository {
       return storedConfig as StrikeLedgerConfig;
     }
 
-    const defaultStoredConfig = toRedisOwnedConfig(DEFAULT_CONFIG);
-    await this.store.set(configKey, JSON.stringify(defaultStoredConfig));
-    return defaultStoredConfig;
+    return toRedisOwnedConfig(DEFAULT_CONFIG);
   }
 
   async getConfig(): Promise<StrikeLedgerConfig> {

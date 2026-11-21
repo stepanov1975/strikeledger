@@ -23,6 +23,7 @@ export type AccountDeletionOptions = {
 export type AccountDeletionRunResult = AccountDeletionOptions & {
   checked: number;
   existingUsers: number;
+  unconfirmedUsers: number;
   deletedUsers: number;
   deletedEntries: number;
   failedChecks: number;
@@ -30,13 +31,11 @@ export type AccountDeletionRunResult = AccountDeletionOptions & {
   stoppedEarly?: true;
 };
 
-export type AccountDeletionRedditClient = {
-  getUserById(userId: string): Promise<unknown | null | undefined>;
-};
+export type AccountState = 'existing' | 'unconfirmed' | 'deleted';
 
 export type RunAccountDeletionCheckRequest = {
   ledgerRepository: LedgerRepository;
-  reddit: AccountDeletionRedditClient;
+  getAccountState: (userId: string) => Promise<AccountState>;
   nowMs: number;
   payload?: Partial<AccountDeletionOptions>;
   getNowMs?: () => number;
@@ -92,7 +91,7 @@ export const normalizeAccountDeletionOptions = (
 
 export const runAccountDeletionCheck = async ({
   ledgerRepository,
-  reddit,
+  getAccountState,
   nowMs,
   payload,
   getNowMs = Date.now,
@@ -108,6 +107,7 @@ export const runAccountDeletionCheck = async ({
 
   let checked = 0;
   let existingUsers = 0;
+  let unconfirmedUsers = 0;
   let deletedUsers = 0;
   let deletedEntries = 0;
   let failedChecks = 0;
@@ -125,9 +125,9 @@ export const runAccountDeletionCheck = async ({
     }
 
     checked += 1;
-    let user: unknown | null | undefined;
+    let state: AccountState;
     try {
-      user = await reddit.getUserById(userId);
+      state = await getAccountState(userId);
     } catch {
       failedChecks += 1;
       await ledgerRepository.markTrackedUserRetrySoon(
@@ -138,8 +138,12 @@ export const runAccountDeletionCheck = async ({
       continue;
     }
 
-    if (user) {
-      existingUsers += 1;
+    if (state !== 'deleted') {
+      if (state === 'existing') {
+        existingUsers += 1;
+      } else {
+        unconfirmedUsers += 1;
+      }
       const cleanupBudget = Math.min(
         options.maxEntriesPerUser,
         remainingEntryBudget
@@ -181,6 +185,7 @@ export const runAccountDeletionCheck = async ({
     ...options,
     checked,
     existingUsers,
+    unconfirmedUsers,
     deletedUsers,
     deletedEntries,
     failedChecks,

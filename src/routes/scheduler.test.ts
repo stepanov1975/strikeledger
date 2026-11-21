@@ -49,6 +49,10 @@ class SchedulerRedisMock {
     return 1;
   }
 
+  async zScore(key: string, member: string): Promise<number | undefined> {
+    return this.sortedSets.get(key)?.get(member);
+  }
+
   async zRem(key: string, members: string[]): Promise<number> {
     const set = this.sortedSets.get(key);
     if (!set) {
@@ -174,6 +178,7 @@ const loadScheduler = async () => {
     getUserById: vi.fn(
       async (): Promise<{ id: string } | undefined> => ({ id: 't2_user' })
     ),
+    modMail: { getConversation: vi.fn() },
   };
   const settings = { getAll: vi.fn(async () => ({})) };
 
@@ -243,14 +248,28 @@ describe('scheduler routes', () => {
     expect(redis.values.has('ledger_entry:old-inactive')).toBe(true);
   });
 
-  it('runs scheduled account deletion checks', async () => {
+  it.each([
+    { title: 'keeps a missing profile with no warning notice', participant: undefined, deleted: false },
+    { title: 'keeps a suspended account', participant: { id: 't2_user', isDeleted: false }, deleted: false },
+    { title: 'ignores a deleted participant from a different account', participant: { id: 't2_other', isDeleted: true }, deleted: false },
+    { title: 'checks the notice after a 404 profile lookup', participant: { id: 't2_user', isDeleted: true }, deleted: true, missingProfileError: true },
+    { title: 'resumes a confirmed purge after the notice entry is removed', participant: { id: Number.parseInt('user', 36), isDeleted: true }, deleted: true, batched: true },
+  ])('$title', async ({ participant, deleted, batched, missingProfileError }) => {
     const nowMs = Date.UTC(2026, 0, 1);
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     const oldMs = nowMs - 2 * 24 * 60 * 60 * 1000;
     const { reddit, redis, schedulerRoutes } = await loadScheduler();
     const entry = buildEntry(oldMs);
-    reddit.getUserById.mockResolvedValueOnce(undefined);
+    if (participant) {
+      entry.userNoticeId = 'notice';
+      reddit.modMail.getConversation.mockResolvedValueOnce({ conversation: { participant } });
+    }
+    if (missingProfileError) {
+      reddit.getUserById.mockRejectedValueOnce(new Error('404 Not Found'));
+    } else {
+      reddit.getUserById.mockResolvedValueOnce(undefined);
+    }
 
     await redis.set(`ledger_entry:${entry.entryId}`, JSON.stringify(entry));
     await redis.zAdd('user:id:t2_user:ledger', {
@@ -273,8 +292,20 @@ describe('scheduler routes', () => {
       member: 't2_user',
       score: entry.createdAtMs,
     });
+    if (batched) {
+      const laterEntry = {
+        ...buildEntry(oldMs + 1),
+        entryId: 'later-entry',
+        targetId: 't3_later',
+      };
+      await redis.set('ledger_entry:later-entry', JSON.stringify(laterEntry));
+      await redis.zAdd('user:id:t2_user:ledger', {
+        member: laterEntry.entryId,
+        score: laterEntry.createdAtMs,
+      });
+    }
 
-    const response = await schedulerRoutes.request('/account-deletion-check', {
+    const request = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -282,18 +313,37 @@ describe('scheduler routes', () => {
         data: {
           checkIntervalHours: 24,
           maxUsers: 5,
-          maxEntriesPerUser: 10,
+          maxEntriesPerUser: batched ? 1 : 10,
           maxEntriesPerRun: 10,
         },
       }),
-    });
+    };
+    const response = await schedulerRoutes.request('/account-deletion-check', request);
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({});
     expect(reddit.getUserById).toHaveBeenCalledWith('t2_user');
-    expect(redis.values.has('ledger_entry:old-inactive')).toBe(false);
-    expect(await redis.zRange('post:t3_target:entries', 0, -1)).toEqual([]);
-    expect(await redis.zRange('users:tracked', 0, -1)).toEqual([]);
+    if (participant) {
+      expect(reddit.modMail.getConversation).toHaveBeenCalledWith({
+        conversationId: 'notice',
+        markRead: false,
+      });
+    } else {
+      expect(reddit.modMail.getConversation).not.toHaveBeenCalled();
+    }
+    expect(redis.values.has('ledger_entry:old-inactive')).toBe(!deleted);
+    expect(await redis.zRange('post:t3_target:entries', 0, -1)).toHaveLength(deleted ? 0 : 1);
+    if (batched) {
+      expect(redis.values.has('account_deletion_confirmed:t2_user')).toBe(true);
+      expect(redis.values.has('ledger_entry:later-entry')).toBe(true);
+      const continuation = await schedulerRoutes.request('/account-deletion-check', request);
+      expect(continuation.status).toBe(200);
+      expect(redis.values.has('ledger_entry:later-entry')).toBe(false);
+      expect(reddit.getUserById).toHaveBeenCalledTimes(1);
+      expect(reddit.modMail.getConversation).toHaveBeenCalledTimes(1);
+    }
+    expect(await redis.zRange('users:tracked', 0, -1)).toHaveLength(deleted ? 0 : 1);
+    expect(redis.values.has('account_deletion_confirmed:t2_user')).toBe(false);
   });
 
   it('runs scheduled deleted-target scrub continuations', async () => {

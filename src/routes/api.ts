@@ -116,7 +116,7 @@ const trimRulePrefix = (label: string): string =>
     .trim();
 
 const buildImportedRuleLabel = (shortName: string, index: number): string => {
-  const name = trimRulePrefix(shortName);
+  const name = trimRulePrefix(shortName) || shortName.trim();
   const ruleNumber = index + 1;
 
   return name ? `Rule ${ruleNumber} - ${name}` : `Rule ${ruleNumber}`;

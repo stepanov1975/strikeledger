@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONFIG, DEFAULT_RULE } from './config';
 import { ConfigRepository, canonicalJson, sha256Hex } from './configRepository';
 import type { NativeSettingsValues } from './nativeSettings';
@@ -23,6 +23,31 @@ describe('ConfigRepository', () => {
     const { repo } = createRepo();
 
     await expect(repo.getConfig()).resolves.toEqual(DEFAULT_CONFIG);
+  });
+
+  it('preserves an Admin save that lands during the first config read', async () => {
+    const { repo, store } = createRepo();
+    const nextConfig = {
+      ...DEFAULT_CONFIG,
+      rules: [{ ...DEFAULT_RULE, label: 'Saved by Admin' }],
+    };
+    vi.spyOn(store, 'get').mockImplementationOnce(async () => {
+      await expect(
+        repo.saveConfig({
+          expectedRevision: DEFAULT_CONFIG.revision,
+          nextConfig,
+          moderatorUsername: 'mod-a',
+          timestampMs: nowMs,
+        })
+      ).resolves.toMatchObject({ status: 'saved' });
+      return null;
+    });
+
+    await repo.getConfig();
+    await expect(repo.getConfig()).resolves.toMatchObject({
+      revision: DEFAULT_CONFIG.revision + 1,
+      rules: nextConfig.rules,
+    });
   });
 
   it('rejects a future stored schema before applying native settings', async () => {

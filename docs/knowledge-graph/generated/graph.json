@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T13:13:22.852Z",
+  "generatedAt": "2026-11-21T13:40:06.039Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1987,6 +1987,8 @@
         "MarkTargetDeletedResult",
         "ReverseLedgerEntryRequest",
         "ReverseLedgerEntryResult",
+        "canFinishReversalDelivery",
+        "getDisplayedSideEffects",
         "isEnforcementInProgress"
       ],
       "imports": [

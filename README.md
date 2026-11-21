@@ -189,6 +189,8 @@ To reverse an entry:
 If reversal mod notes are enabled, StrikeLedger records a native mod note for the reversal.
 If user notices are enabled, StrikeLedger also sends the affected user a private Modmail notice with their updated active total.
 
+If a reversal was saved before delivery began, History offers `Finish reversal` to send the outstanding Modmail notice or mod note. When delivery began and the result could not be saved, History shows the outcome as `unconfirmed`.
+
 ## Manual Recalculation
 
 Moderators with full settings access can recalculate a user's active total from Admin. Enter a username or `id:t2_*` user key, then click `Recalculate`. Username input resolves the live Reddit user first. Recalculation rebuilds the cached active total from the ID-keyed ledger and current decay settings.
@@ -220,7 +222,7 @@ StrikeLedger stores ledger history, active-total caches, dashboard records, and 
 
 The app runs an hourly cleanup job. Cleanup deletes old reversed entries and old entries that have no active points; entries that still contribute active points are kept. The default cleanup retention window is 365 days, and Admin users can run the same cleanup from the dashboard.
 
-The app runs an hourly account deletion check. If a Reddit profile is unavailable, StrikeLedger checks warning and reversal Modmail notices for Reddit's deletion status. The search can continue across scheduled runs. It removes the user's ledger and identifying data when a notice confirms deletion for the same account. If the check cannot confirm deletion, the records remain subject to normal retention.
+**Account deletion cleanup is best effort.** When a Reddit profile is unavailable, the hourly check looks for confirmation in existing StrikeLedger warning and reversal notices in Reddit Modmail. If Reddit marks the matching account as deleted in a readable notice, StrikeLedger removes the account's ledger and associated indexed data in batches. If deletion remains unconfirmed, for example because private notices were disabled or the stored notices are unreadable, identifying records remain subject to normal retention.
 
 Reddit delete-event triggers are also part of the compliance path. `onPostDelete` and `onCommentDelete` scrub stored target permalinks because Reddit permalinks can include author-identifying or content-derived URL text. They keep the moderation audit entry but clear the permalink and record when the target was deleted.
 

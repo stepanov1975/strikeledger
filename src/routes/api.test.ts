@@ -1235,6 +1235,15 @@ describe('api routes', () => {
       expect(response.status).toBe(200);
       expect(body.entries).toHaveLength(25);
       expect(body.nextOffset).toBe(525);
+      if (scope === 'author') {
+        expect(redis.zRangeCalls).toContainEqual(
+          expect.objectContaining({
+            key: 'user:id:t2_user:ledger',
+            start: 500,
+            stop: 525,
+          })
+        );
+      }
 
       const lastPage = await api.request(
         '/history?contextToken=token-1&offset=525'
@@ -1731,6 +1740,83 @@ describe('api routes', () => {
     expect(reddit.addModNote).not.toHaveBeenCalled();
     expect(body.sideEffects.reversalModNote).toBe('skipped');
   });
+
+  it('finishes unstarted reversal delivery once with the original moderator choices', async () => {
+    const { api, redis, reddit } = await loadApi(['all']);
+    await seedLedger(
+      redis,
+      buildEntry({
+        status: 'reversed',
+        reversedAtMs: Date.now() - 120_000,
+        reversalReason: 'original reason',
+        reversalSideEffectsStartedAtMs: null,
+        sideEffects: { ...EMPTY_SIDE_EFFECTS, reversalUserNotice: 'pending' },
+      })
+    );
+    await seedViewContext(redis, {});
+    const history = await api.request('/history?contextToken=token-1');
+    await expect(history.json()).resolves.toMatchObject({
+      entries: [{ canFinishReversalDelivery: true }],
+    });
+
+    const finish = () =>
+      api.request('/reverse', {
+        method: 'POST',
+        body: JSON.stringify({ entryId: 'entry-1', addNativeModNote: true }),
+      });
+    await expect((await finish()).json()).resolves.toMatchObject({
+      entry: {
+        reversalReason: 'original reason',
+        canFinishReversalDelivery: false,
+        sideEffects: {
+          reversalModNote: 'skipped',
+          reversalUserNotice: 'succeeded',
+        },
+      },
+    });
+    await expect((await finish()).json()).resolves.toMatchObject({
+      status: 'already_reversed',
+      entry: { sideEffects: { reversalUserNotice: 'succeeded' } },
+    });
+    expect(reddit.addModNote).not.toHaveBeenCalled();
+    expect(reddit.modMail.createConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, Date.now() - 120_000])(
+    'reports uncertain outcomes for abandoned reversal effects with start time %s',
+    async (startedAtMs) => {
+      const { api, redis, reddit } = await loadApi(['all']);
+      await seedLedger(
+        redis,
+        buildEntry({
+          status: 'reversed',
+          reversedAtMs: Date.now() - 120_000,
+          ...(startedAtMs === undefined
+            ? {}
+            : { reversalSideEffectsStartedAtMs: startedAtMs }),
+          sideEffects: {
+            ...EMPTY_SIDE_EFFECTS,
+            reversalModNote: 'succeeded',
+            reversalUserNotice: 'pending',
+          },
+        })
+      );
+      const response = await api.request('/reverse', {
+        method: 'POST',
+        body: JSON.stringify({ entryId: 'entry-1', reversalReason: 'retry' }),
+      });
+      await expect(response.json()).resolves.toMatchObject({
+        status: 'already_reversed',
+        entry: {
+          sideEffects: {
+            reversalModNote: 'succeeded',
+            reversalUserNotice: 'unconfirmed',
+          },
+        },
+      });
+      expect(reddit.modMail.createConversation).not.toHaveBeenCalled();
+    }
+  );
 
   it('checkpoints reversal side effects before the final ledger update', async () => {
     const { api, redis } = await loadApi(['posts']);

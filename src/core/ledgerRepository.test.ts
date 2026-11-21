@@ -980,6 +980,34 @@ describe('LedgerRepository', () => {
     });
   });
 
+  it('purges identifying snapshots from consumed retry forms', async () => {
+    const { repo } = createRepo();
+    const entry = buildEntry();
+    await repo.saveFormNonce(buildNonce());
+    await repo.createLedgerEntry({
+      entry,
+      formNonce: entry.formNonce,
+      nowMs,
+      submittedAtMs: nowMs,
+      config: DEFAULT_CONFIG,
+    });
+    await repo.saveFormNonce(buildNonce({ nonce: 'retry-form' }));
+    await expect(
+      repo.createLedgerEntry({
+        entry: buildEntry({ entryId: 'retry', formNonce: 'retry-form' }),
+        formNonce: 'retry-form',
+        nowMs,
+        submittedAtMs: nowMs,
+        config: DEFAULT_CONFIG,
+      })
+    ).resolves.toMatchObject({ status: 'idempotent' });
+
+    await expect(
+      repo.deleteUserLedgerByUserId(entry.userId, 10)
+    ).resolves.toMatchObject({ remaining: 0 });
+    await expect(repo.getFormNonce('retry-form')).resolves.toBeNull();
+  });
+
   it('returns the existing retry entry across retry bucket boundaries', async () => {
     const { repo } = createRepo();
     const firstSubmittedAtMs = nowMs + 10 * 60 * 1000 - 1;
@@ -1314,6 +1342,40 @@ describe('LedgerRepository', () => {
     });
     await expect(store.zRange('target:t1_deleted:scrubbed_entries', 0, -1))
       .resolves.toEqual([]);
+  });
+
+  it('reads only the requested ledger rows across target indexes at a deep offset', async () => {
+    const { repo, store } = createRepo();
+    const targetId = 't1_deleted';
+    for (let index = 0; index < 60; index += 1) {
+      const entry = buildEntry({
+        entryId: `entry-${index}`,
+        targetId,
+        targetKind: 'comment',
+        createdAtMs: nowMs + index,
+      });
+      await seedEntry(store, entry);
+      if (index % 2 === 0) {
+        await store.zRem(`target:${targetId}:entries`, [entry.entryId]);
+        await store.zAdd(`target:${targetId}:scrubbed_entries`, {
+          member: entry.entryId,
+          score: entry.createdAtMs,
+        });
+      }
+    }
+    const read = vi.spyOn(repo, 'getLedgerEntry');
+    await expect(
+      repo.getTargetLedgerPage(targetId, 50, 3, 'testsub')
+    ).resolves.toMatchObject([
+      { entryId: 'entry-9' },
+      { entryId: 'entry-8' },
+      { entryId: 'entry-7' },
+    ]);
+    expect(read).toHaveBeenCalledTimes(3);
+    await expect(
+      repo.getTargetLedgerPage(targetId, 60, 3, 'testsub')
+    ).resolves.toEqual([]);
+    expect(read).toHaveBeenCalledTimes(3);
   });
 
   it('scrubs legacy post entries while preserving target History', async () => {
@@ -1666,6 +1728,32 @@ describe('LedgerRepository', () => {
     await expect(repo.getUserLedgerPage('id:t2_user', 1, 1)).resolves.toEqual([
       expect.objectContaining({ entryId: 'entry-2' }),
     ]);
+  });
+
+  it('keeps the lookahead rank when user History skips a foreign row', async () => {
+    const { repo, store } = createRepo();
+    for (const [score, name] of ['old', 'foreign', 'recent'].entries()) {
+      await seedEntry(
+        store,
+        buildEntry({
+          entryId: name,
+          createdAtMs: nowMs + score,
+          subredditName: name === 'foreign' ? 'othersub' : 'testsub',
+        })
+      );
+    }
+    await expect(
+      repo.getUserHistoryPage('id:t2_user', 0, 1, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'recent' }],
+      nextOffset: 2,
+    });
+    await expect(
+      repo.getUserHistoryPage('id:t2_user', 2, 1, 'testsub')
+    ).resolves.toMatchObject({
+      entries: [{ entryId: 'old' }],
+      nextOffset: null,
+    });
   });
 
   it('pages user ledger entries without reading full ledgers for each identifier', async () => {
@@ -2235,6 +2323,46 @@ describe('LedgerRepository', () => {
       )
     ).resolves.toBe(3);
     expect(store.zRangeCalls.some((call) => call.stop === -1)).toBe(false);
+  });
+
+  it('does not reuse the ledger version after cleanup and a new warning', async () => {
+    const { repo, store } = createRepo();
+    const old = nowMs - 400 * MS_PER_DAY;
+    store.nowMs = old;
+    const entry = buildEntry({ createdAtMs: old });
+    await repo.saveFormNonce(
+      buildNonce({ createdAtMs: old, expiresAtMs: old + 600_000 })
+    );
+    await repo.createLedgerEntry({
+      entry,
+      formNonce: entry.formNonce,
+      nowMs: old,
+      submittedAtMs: old,
+      config: DEFAULT_CONFIG,
+    });
+    const versionKey = 'user:id:t2_user:ledger_version';
+    const firstVersion = await store.get(versionKey);
+
+    store.nowMs = nowMs;
+    await repo.cleanupLedger({
+      config: DEFAULT_CONFIG,
+      maxEntries: 10,
+      nowMs,
+      retentionDays: 365,
+      subredditName: 'testsub',
+    });
+    const next = buildEntry({ entryId: 'entry-new', targetId: 't3_new' });
+    await repo.saveFormNonce(buildNonce({ targetId: next.targetId }));
+    await expect(
+      repo.createLedgerEntry({
+        entry: next,
+        formNonce: next.formNonce,
+        nowMs,
+        submittedAtMs: nowMs,
+        config: DEFAULT_CONFIG,
+      })
+    ).resolves.toMatchObject({ status: 'created', activeTotal: 1 });
+    expect(await store.get(versionKey)).not.toEqual(firstVersion);
   });
 
   it('retries active-total recalculation when the ledger changes mid-read', async () => {

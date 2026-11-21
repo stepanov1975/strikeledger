@@ -49,6 +49,7 @@ type LedgerEntryRow = {
   createdAtMs: number;
   status: string;
   enforcementInProgress?: boolean;
+  canFinishReversalDelivery?: boolean;
   sideEffects: SideEffects;
   reversedAtMs?: number;
   reversedBy?: string;
@@ -459,11 +460,15 @@ const renderCompactEntryList = (
 
     if (
       options.onReverse &&
-      entry.status !== 'reversed' &&
+      (entry.status !== 'reversed' || entry.canFinishReversalDelivery) &&
       !entry.enforcementInProgress
     ) {
       const actions = create('div', 'compact-entry-actions');
-      const reverseButton = create('button', 'secondary-button', 'Reverse');
+      const reverseButton = create(
+        'button',
+        'secondary-button',
+        entry.canFinishReversalDelivery ? 'Finish reversal' : 'Reverse'
+      );
       reverseButton.type = 'button';
       reverseButton.addEventListener('click', () => {
         options.onReverse?.(entry);
@@ -545,8 +550,15 @@ const renderEntryTable = (
     if (options.onReverse) {
       const actionCell = create('td');
       const actions = create('div', 'table-actions');
-      if (entry.status !== 'reversed' && !entry.enforcementInProgress) {
-        const reverseButton = create('button', 'secondary-button', 'Reverse');
+      if (
+        (entry.status !== 'reversed' || entry.canFinishReversalDelivery) &&
+        !entry.enforcementInProgress
+      ) {
+        const reverseButton = create(
+          'button',
+          'secondary-button',
+          entry.canFinishReversalDelivery ? 'Finish reversal' : 'Reverse'
+        );
         reverseButton.type = 'button';
         reverseButton.addEventListener('click', () => {
           options.onReverse?.(entry);
@@ -593,10 +605,29 @@ const renderHistory = () => {
   if (historyNextOffset !== null) {
     const loadMore = create('button', 'load-more', 'Load more');
     loadMore.type = 'button';
-    loadMore.addEventListener('click', () => {
-      void loadHistory(historyNextOffset ?? 0, captureExpandedViewRequest());
+    const offset = historyNextOffset;
+    const pageError = create('div', 'error');
+    pageError.hidden = true;
+    pageError.setAttribute('role', 'alert');
+    loadMore.addEventListener('click', async () => {
+      const request = captureExpandedViewRequest();
+      loadMore.disabled = true;
+      pageError.hidden = true;
+      try {
+        await loadHistory(offset, request);
+      } catch (error) {
+        if (isCurrentExpandedViewRequest(request) && loadMore.isConnected) {
+          pageError.textContent =
+            error instanceof Error
+              ? error.message
+              : 'Could not load more history.';
+          pageError.hidden = false;
+        }
+      } finally {
+        loadMore.disabled = false;
+      }
     });
-    children.push(loadMore);
+    children.push(loadMore, pageError);
   }
 
   main.replaceChildren(...children);
@@ -679,9 +710,14 @@ const loadHistory = async (offset: number, request: ExpandedViewRequest) => {
     return;
   }
 
+  const entriesAtStart = historyEntries;
   const response = await fetchJson<HistoryResponse>(`/api/history?${params}`);
 
-  if (!isCurrentExpandedViewRequest(request)) {
+  if (
+    !isCurrentExpandedViewRequest(request) ||
+    (offset > 0 &&
+      (historyNextOffset !== offset || historyEntries !== entriesAtStart))
+  ) {
     return;
   }
 
@@ -789,13 +825,11 @@ const showReverseDialog = (
   });
 
 const reverseEntry = async (entry: LedgerEntryRow) => {
-  const reversal = await showReverseDialog(entry, historyCanAddReversalModNote);
-  if (!reversal) {
-    return;
-  }
-
   const request = captureExpandedViewRequest();
-  if (!isCurrentExpandedViewRequest(request)) {
+  const reversal = entry.canFinishReversalDelivery
+    ? {}
+    : await showReverseDialog(entry, historyCanAddReversalModNote);
+  if (!reversal || !isCurrentExpandedViewRequest(request)) {
     return;
   }
 
@@ -827,7 +861,9 @@ const reverseEntry = async (entry: LedgerEntryRow) => {
     historyNotice =
       result.status === 'already_reversed'
         ? 'Strike was already reversed.'
-        : `Strike reversed. Active total: ${result.activeTotal}.`;
+        : entry.canFinishReversalDelivery
+          ? 'Reversal delivery processed. See History for the outcome.'
+          : `Strike reversed. Active total: ${result.activeTotal}.`;
     await loadHistory(0, request);
   } catch (error) {
     if (isCurrentExpandedViewRequest(request)) {
@@ -1251,14 +1287,51 @@ const mergeImportedRules = (
   mode: RuleImportMode
 ): RuleConfig[] => {
   const usedIds = buildUsedRuleIds(currentRules);
-  const importedNames = new Set<string>();
-  const matched = new Set<RuleConfig>();
-  const merged = importedRules.flatMap((rule) => {
+  const incoming = importedRules.map((rule) => {
     const name = normalizeRuleMatchValue(rule.redditShortName);
-    const matches = currentRules.filter(
+    // Older imports could strip digits that were part of the actual rule name.
+    const legacyName = rule.redditShortName
+      .trim()
+      .replace(/^(?:rule\s*)?\d+(?!\.\d)\s*[-:.)]?\s*/i, '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    const exact = currentRules.filter(
       (existing) => normalizeRuleMatchValue(existing.label) === name
     );
-    if (!name || importedNames.has(name) || matches.length > 1) {
+    return { rule, name, legacyName, exact };
+  });
+  const exactMatches = new Set(incoming.flatMap(({ exact }) => exact));
+  const importedNames = new Set<string>();
+  const matched = new Set<RuleConfig>();
+  const merged = incoming.flatMap(({ rule, name, legacyName, exact }) => {
+    const legacy =
+      exact.length === 0 && legacyName !== name
+        ? currentRules.filter(
+            (existing) =>
+              legacyName
+                ? /^rule\s+\d+\s+-\s+/i.test(existing.label.trim()) &&
+                  normalizeRuleMatchValue(existing.label) === legacyName
+                : /^rule\s+\d+$/i.test(existing.label.trim())
+          )
+        : [];
+    const matches = exact.length ? exact : legacy;
+    const ambiguousLegacy =
+      legacy.length > 0 &&
+      (!legacyName ||
+        legacy.some((existing) => exactMatches.has(existing)) ||
+        incoming.some(
+          (other) =>
+            other.rule !== rule &&
+            other.exact.length === 0 &&
+            other.legacyName === legacyName
+        ));
+    if (
+      !name ||
+      importedNames.has(name) ||
+      matches.length > 1 ||
+      ambiguousLegacy
+    ) {
       throw new Error(
         `Resolve the ambiguous rule name "${rule.label}" before importing.`
       );

@@ -14,6 +14,7 @@ import { logError } from './logging';
 import {
   isRedisTransactionConflictError,
   type RedisStore,
+  type ZMember,
 } from './redisStore';
 import {
   MS_PER_DAY,
@@ -128,6 +129,7 @@ export type ReverseLedgerEntryRequest = {
   reversedBy: string;
   reversalReason: string;
   reversalNote?: string;
+  addNativeModNote?: boolean;
   userKeys?: string[];
   cacheUserKey?: string;
   config: StrikeLedgerConfig;
@@ -294,6 +296,36 @@ export const isEnforcementInProgress = (
   entry.status === 'pending' &&
   nowMs < entry.createdAtMs + ENFORCEMENT_STALE_AFTER_MS;
 
+export const canFinishReversalDelivery = (entry: LedgerEntry): boolean =>
+  entry.status === 'reversed' &&
+  entry.reversalSideEffectsStartedAtMs === null &&
+  (entry.sideEffects.reversalModNote === 'pending' ||
+    entry.sideEffects.reversalUserNotice === 'pending');
+
+export const getDisplayedSideEffects = (
+  entry: LedgerEntry,
+  nowMs: number
+): SideEffects => {
+  const startedAtMs =
+    entry.reversalSideEffectsStartedAtMs ?? entry.reversedAtMs;
+  if (
+    entry.status !== 'reversed' ||
+    entry.reversalSideEffectsStartedAtMs === null ||
+    (startedAtMs !== undefined &&
+      nowMs < startedAtMs + ENFORCEMENT_STALE_AFTER_MS)
+  ) {
+    return entry.sideEffects;
+  }
+  const { reversalModNote, reversalUserNotice } = entry.sideEffects;
+  return {
+    ...entry.sideEffects,
+    reversalModNote:
+      reversalModNote === 'pending' ? 'unconfirmed' : reversalModNote,
+    reversalUserNotice:
+      reversalUserNotice === 'pending' ? 'unconfirmed' : reversalUserNotice,
+  };
+};
+
 const uniqueUserKeys = (userKeys: string[]): string[] =>
   Array.from(new Set(userKeys.map((userKey) => userKey.trim()).filter(Boolean)));
 
@@ -312,14 +344,9 @@ const getEntryDeletionKeys = (entry: LedgerEntry): string[] =>
     targetDeletedKey
   );
 
-const parseLedgerVersion = (raw: string | null): number => {
-  const version = Number(raw);
-  return Number.isInteger(version) && version >= 0 ? version : 0;
-};
-
 const ledgerVersionsEqual = (
-  left: Map<string, number>,
-  right: Map<string, number>
+  left: Map<string, string | null>,
+  right: Map<string, string | null>
 ): boolean => {
   if (left.size !== right.size) {
     return false;
@@ -391,6 +418,9 @@ const compareEntriesNewestFirst = (
 
   return right.entryId.localeCompare(left.entryId);
 };
+
+const compareIndexedEntries = (left: ZMember, right: ZMember): number =>
+  right.score - left.score || right.member.localeCompare(left.member);
 
 const getCleanupRetentionTimestampMs = (entry: LedgerEntry): number =>
   entry.status === 'reversed' && entry.reversedAtMs !== undefined
@@ -623,6 +653,37 @@ export class LedgerRepository {
     return entries;
   }
 
+  async getUserHistoryPage(
+    userKey: string,
+    offset: number,
+    pageSize: number,
+    subredditName: string
+  ): Promise<{ entries: LedgerEntry[]; nextOffset: number | null }> {
+    const entries: LedgerEntry[] = [];
+    for (let rank = offset; ; rank += pageSize + 1) {
+      const ids = await this.store.zRange(
+        userLedgerKey(userKey),
+        rank,
+        rank + pageSize,
+        {
+          reverse: true,
+        }
+      );
+      const page = await Promise.all(ids.map((id) => this.getLedgerEntry(id)));
+      for (const [index, entry] of page.entries()) {
+        if (entry && isEntryForSubreddit(entry, subredditName)) {
+          if (entries.length === pageSize) {
+            return { entries, nextOffset: rank + index };
+          }
+          entries.push(entry);
+        }
+      }
+      if (ids.length <= pageSize) {
+        return { entries, nextOffset: null };
+      }
+    }
+  }
+
   async getTargetLedgerPage(
     targetId: string,
     offset: number,
@@ -633,25 +694,65 @@ export class LedgerRepository {
       return [];
     }
 
-    const stop = limit < 0 ? -1 : offset + limit - 1;
-    const entryIds = await this.store.zRange(
-      targetEntriesKey(targetId),
-      0,
-      stop,
-      { reverse: true }
-    );
-    const scrubbedIds = await this.store.zRange(
-      scrubbedTargetEntriesKey(targetId),
-      0,
-      stop,
-      { reverse: true }
-    );
-    const entries = await this.getLedgerEntriesById([
-      ...new Set([...entryIds, ...scrubbedIds]),
+    const leftKey = targetEntriesKey(targetId);
+    const rightKey = scrubbedTargetEntriesKey(targetId);
+    const read = (key: string, start: number, stop: number) =>
+      this.store.zRangeWithScores(key, start, stop, { reverse: true });
+    // Split the requested rank between the two sorted indexes by comparing
+    // the neighbors of each candidate partition. Deletion moves rows between them.
+    let low = 0;
+    let high = offset;
+    let leftStart = 0;
+    let rightStart = 0;
+    while (offset > 0) {
+      if (low > high) {
+        return [];
+      }
+      const leftCount = low + Math.floor((high - low) / 2);
+      const rightCount = offset - leftCount;
+      const [left, right] = await Promise.all([
+        read(leftKey, Math.max(0, leftCount - 1), leftCount),
+        read(rightKey, Math.max(0, rightCount - 1), rightCount),
+      ]);
+      const leftPrevious = leftCount ? left[0] : undefined;
+      const rightPrevious = rightCount ? right[0] : undefined;
+      const leftNext = left[leftCount ? 1 : 0];
+      const rightNext = right[rightCount ? 1 : 0];
+      if (
+        (leftCount && !leftPrevious) ||
+        (leftPrevious &&
+          rightNext &&
+          compareIndexedEntries(leftPrevious, rightNext) > 0)
+      ) {
+        high = leftCount - 1;
+      } else if (
+        (rightCount && !rightPrevious) ||
+        (rightPrevious &&
+          leftNext &&
+          compareIndexedEntries(rightPrevious, leftNext) > 0)
+      ) {
+        low = leftCount + 1;
+      } else {
+        leftStart = leftCount;
+        rightStart = rightCount;
+        break;
+      }
+    }
+
+    const [left, right] = await Promise.all([
+      read(leftKey, leftStart, limit < 0 ? -1 : leftStart + limit - 1),
+      read(rightKey, rightStart, limit < 0 ? -1 : rightStart + limit - 1),
     ]);
-    const existingEntries = entries
-      .sort(compareEntriesNewestFirst)
-      .slice(offset, limit < 0 ? undefined : offset + limit);
+    const entryIds = [
+      ...new Set(
+        [...left, ...right]
+          .sort(compareIndexedEntries)
+          .map(({ member }) => member)
+      ),
+    ];
+    const existingEntries = await this.getLedgerEntriesById(
+      limit < 0 ? entryIds : entryIds.slice(0, limit)
+    );
 
     return subredditName === undefined
       ? existingEntries
@@ -964,10 +1065,18 @@ export class LedgerRepository {
         const reversedEntry: LedgerEntry = {
           ...entry,
           status: 'reversed',
+          reversalSideEffectsStartedAtMs: null,
           sideEffects: {
             ...entry.sideEffects,
-            reversalModNote: 'pending',
-            reversalUserNotice: 'pending',
+            reversalModNote:
+              request.config.nativeModNotesEnabled &&
+              request.config.reversalNativeModNotesEnabled &&
+              request.addNativeModNote !== false
+                ? 'pending'
+                : 'skipped',
+            reversalUserNotice: request.config.userNoticesEnabled
+              ? 'pending'
+              : 'skipped',
           },
           reversedAtMs: request.reversedAtMs,
           reversedBy: request.reversedBy,
@@ -1011,6 +1120,19 @@ export class LedgerRepository {
     }
 
     return result;
+  }
+
+  async claimReversalDelivery(entryId: string): Promise<LedgerEntry | null> {
+    const key = ledgerEntryKey(entryId);
+    return this.store.runTransaction([key], async () => {
+      const entry = await this.getLedgerEntry(entryId);
+      if (!entry || !canFinishReversalDelivery(entry)) {
+        return null;
+      }
+      const claimed = { ...entry, reversalSideEffectsStartedAtMs: Date.now() };
+      await this.store.set(key, JSON.stringify(claimed));
+      return claimed;
+    });
   }
 
   async cleanupLedger(
@@ -1495,12 +1617,12 @@ export class LedgerRepository {
 
   private async getUserLedgerVersions(
     userKeys: string[]
-  ): Promise<Map<string, number>> {
-    const versions = new Map<string, number>();
+  ): Promise<Map<string, string | null>> {
+    const versions = new Map<string, string | null>();
     for (const userKey of uniqueUserKeys(userKeys)) {
       versions.set(
         userKey,
-        parseLedgerVersion(await this.store.get(userLedgerVersionKey(userKey)))
+        await this.store.get(userLedgerVersionKey(userKey))
       );
     }
 
@@ -1508,8 +1630,10 @@ export class LedgerRepository {
   }
 
   private async bumpUserLedgerVersions(userKeys: string[]): Promise<void> {
+    // Retention removes the key with the last entry. A recreated ledger needs a fresh version.
+    const version = crypto.randomUUID();
     for (const userKey of uniqueUserKeys(userKeys)) {
-      await this.store.incrBy(userLedgerVersionKey(userKey), 1);
+      await this.store.set(userLedgerVersionKey(userKey), version);
       await this.store.del(activeTotalKey(userKey));
     }
   }
@@ -1518,7 +1642,7 @@ export class LedgerRepository {
     userKey: string,
     cache: CachedActiveTotal,
     sourceUserKeys: string[],
-    expectedVersions: Map<string, number>
+    expectedVersions: Map<string, string | null>
   ): Promise<boolean> {
     try {
       return await this.store.runTransaction(
@@ -1795,9 +1919,6 @@ export class LedgerRepository {
       } satisfies FormNonceRecord),
       { expiresAtMs: nonce.expiresAtMs }
     );
-    await this.store.zRem(userFormNonceIndexKey(getFormNonceUserKey(nonce)), [
-      nonce.nonce,
-    ]);
   }
 
   private async addTrackedUserIfMissing(
@@ -2085,6 +2206,10 @@ export class LedgerRepository {
       request.entry.createdAtMs
     );
     await this.consumeNonce(nonce, request.entry.entryId, request.nowMs);
+    // The entry directly references this nonce. Retry form aliases stay in the user index.
+    await this.store.zRem(userFormNonceIndexKey(getFormNonceUserKey(nonce)), [
+      nonce.nonce,
+    ]);
     await this.store.set(
       getDuplicateClaimKey({
         targetId: request.entry.targetId,

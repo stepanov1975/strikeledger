@@ -30,6 +30,12 @@ export interface RedisStore {
     stop: number,
     options?: ZRangeOptions
   ): Promise<string[]>;
+  zRangeWithScores(
+    key: string,
+    start: number,
+    stop: number,
+    options?: ZRangeOptions
+  ): Promise<ZMember[]>;
   runTransaction<T>(
     watchedKeys: readonly string[],
     operation: () => Promise<T>
@@ -120,19 +126,31 @@ export class FakeRedisStore implements RedisStore {
     stop: number,
     options: ZRangeOptions = {}
   ): Promise<string[]> {
+    return (await this.zRangeWithScores(key, start, stop, options)).map(
+      ({ member }) => member
+    );
+  }
+
+  async zRangeWithScores(
+    key: string,
+    start: number,
+    stop: number,
+    options: ZRangeOptions = {}
+  ): Promise<ZMember[]> {
     const set = this.sortedSets.get(key);
     if (!set) {
       return [];
     }
 
-    const sortedEntries = Array.from(set.entries())
-      .sort(([leftMember, leftScore], [rightMember, rightScore]) => {
+    const sortedEntries = Array.from(set.entries()).sort(
+      ([leftMember, leftScore], [rightMember, rightScore]) => {
         if (leftScore !== rightScore) {
           return leftScore - rightScore;
         }
 
         return leftMember.localeCompare(rightMember);
-      });
+      }
+    );
     let rangedEntries =
       options.by === 'score'
         ? sortedEntries.filter(([, score]) => score >= start && score <= stop)
@@ -148,18 +166,13 @@ export class FakeRedisStore implements RedisStore {
       rangedEntries = rangedEntries.slice(offset, offset + count);
     }
 
-    const members = rangedEntries.map(([member]) => member);
-
+    const members = rangedEntries.map(([member, score]) => ({ member, score }));
     if (options.by === 'score') {
       return members;
     }
 
     const normalizedStop = stop < 0 ? members.length + stop : stop;
-    if (normalizedStop < start) {
-      return [];
-    }
-
-    return members.slice(start, normalizedStop + 1);
+    return normalizedStop < start ? [] : members.slice(start, normalizedStop + 1);
   }
 
   readonly transactionWatchKeys: string[][] = [];

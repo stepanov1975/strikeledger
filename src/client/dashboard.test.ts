@@ -132,15 +132,35 @@ describe('dashboard startup', () => {
     document.body.innerHTML = '<div id="app"></div>';
   });
 
-  it.each(['replace', 'sync-labels-order'])(
+  it.each(['replace', 'sync-labels-order', 'add-missing'])(
     'preserves rule IDs and point overrides when Reddit reorders rules in %s mode',
     async (mode) => {
       devvitClient.mode = 'expanded';
       const rules = [
-        { id: 'rule-1', label: 'Rule 1 - Harassment', enabled: true, pointOverrides: { warn: 9 } },
-        { id: 'rule-2', label: 'Rule 2 - Spam', enabled: true, pointOverrides: { warn: 2 } },
-        { id: 'rule-3', label: 'Rule 3 - 18+ only', enabled: true, pointOverrides: { warn: 3 } },
-        { id: 'rule-4', label: 'Rule 4 - 21+ only', enabled: true, pointOverrides: { warn: 4 } },
+        {
+          id: 'rule-1',
+          label: 'Rule 1 - Harassment',
+          enabled: true,
+          pointOverrides: { warn: 9 },
+        },
+        {
+          id: 'rule-2',
+          label: 'Rule 2 - Spam',
+          enabled: true,
+          pointOverrides: { warn: 2 },
+        },
+        {
+          id: 'rule-3',
+          label: 'Rule 3 - + only',
+          enabled: true,
+          pointOverrides: { warn: 3 },
+        },
+        {
+          id: 'rule-4',
+          label: 'Rule 4 - 21+ only',
+          enabled: true,
+          pointOverrides: { warn: 4 },
+        },
       ];
       vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
         switch (String(input)) {
@@ -171,18 +191,98 @@ describe('dashboard startup', () => {
       buttonByText('Apply import preview').click();
 
       const rows = Array.from(document.querySelectorAll('[data-rule-row]'));
-      expect(rows.map((row) =>
-        ['id', 'label', 'point-warn'].map((key) =>
-          row.querySelector<HTMLInputElement>(`[data-rule-field="${key}"]`)?.value
+      expect(
+        rows.map((row) =>
+          ['id', 'label', 'point-warn'].map((key) =>
+            row.querySelector<HTMLInputElement>(`[data-rule-field="${key}"]`)?.value
+          )
         )
-      )).toEqual([
-        ['rule-2', 'Rule 1 - Spam', '2'],
-        ['rule-1', 'Rule 2 - Harassment', '9'],
-        ['rule-4', 'Rule 3 - 21+ only', '4'],
-        ['rule-3', 'Rule 4 - 18+ only', '3'],
-      ]);
+      ).toEqual(
+        mode === 'add-missing'
+          ? [
+              ['rule-1', 'Rule 1 - Harassment', '9'],
+              ['rule-2', 'Rule 2 - Spam', '2'],
+              ['rule-3', 'Rule 3 - + only', '3'],
+              ['rule-4', 'Rule 4 - 21+ only', '4'],
+            ]
+          : [
+              ['rule-2', 'Rule 1 - Spam', '2'],
+              ['rule-1', 'Rule 2 - Harassment', '9'],
+              ['rule-4', 'Rule 3 - 21+ only', '4'],
+              ['rule-3', 'Rule 4 - 18+ only', '3'],
+            ]
+      );
     }
   );
+
+  it('loads a History page once and reports a fetch failure inline', async () => {
+    devvitClient.mode = 'expanded';
+    const secondPage = deferred<Response>();
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      if (url === '/api/bootstrap') {
+        return Promise.resolve(jsonResponse(expandedBootstrap('history')));
+      }
+      if (url.includes('offset=25')) {
+        return secondPage.promise;
+      }
+      return Promise.resolve(
+        jsonResponse({ ...historyResponse(true), nextOffset: 25 })
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await import('./dashboard');
+    await waitFor(() => buttonByText('Load more'));
+    const firstButton = buttonByText('Load more');
+    firstButton.click();
+    firstButton.click();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes('offset=25'))
+    ).toHaveLength(1);
+    secondPage.resolve(jsonResponse({}, 503));
+    await waitFor(() =>
+      expect(document.querySelector('.error')?.textContent).toContain('503')
+    );
+    expect(buttonByText('Load more').disabled).toBe(false);
+    expect(
+      document.querySelector('.compact-entry-list')?.children
+    ).toHaveLength(1);
+  });
+
+  it('finishes recorded reversal delivery without asking for a new reason', async () => {
+    devvitClient.mode = 'expanded';
+    const entry = {
+      ...historyEntry,
+      status: 'reversed',
+      canFinishReversalDelivery: true,
+    };
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, options?: RequestInit) => {
+        switch (String(input)) {
+          case '/api/bootstrap':
+            return jsonResponse(expandedBootstrap('history'));
+          case '/api/reverse':
+            expect(JSON.parse(String(options?.body))).toEqual({
+              entryId: entry.entryId,
+              contextToken: 'view-token',
+            });
+            return jsonResponse({ status: 'reversed', activeTotal: 0 });
+          default:
+            return jsonResponse(historyResponse(true, [entry]));
+        }
+      }
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await import('./dashboard');
+    await waitFor(() => buttonByText('Finish reversal'));
+    buttonByText('Finish reversal').click();
+    await waitFor(() =>
+      expect(document.querySelector('.notice')?.textContent).toContain(
+        'Reversal delivery processed'
+      )
+    );
+    expect(document.querySelector('dialog')).toBeNull();
+  });
 
   it('reuses the in-flight expanded bootstrap request for duplicate expanded callbacks', async () => {
     devvitClient.mode = 'expanded';

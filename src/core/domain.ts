@@ -8,7 +8,12 @@ export type TargetKind = 'post' | 'comment';
 
 export type LedgerStatus = 'pending' | 'succeeded' | 'partial' | 'reversed';
 
-export type SideEffectStatus = 'pending' | 'skipped' | 'succeeded' | 'failed';
+export type SideEffectStatus =
+  | 'pending'
+  | 'skipped'
+  | 'succeeded'
+  | 'failed'
+  | 'unconfirmed';
 
 export type PublicCommentOptionStatus = {
   distinguish?: SideEffectStatus;
@@ -100,6 +105,7 @@ export type LedgerEntry = {
   reversedBy?: string;
   reversalReason?: string;
   reversalNote?: string;
+  reversalSideEffectsStartedAtMs?: number | null;
 };
 
 export const ACTION_LABELS: Record<StrikeAction, string> = {

@@ -289,6 +289,35 @@ describe('menu routes', () => {
     expect(record).not.toHaveProperty('userKey');
   });
 
+  it('serializes dashboard creation through Reddit and reuses the saved post', async () => {
+    const { menu, reddit } = await loadMenu(['all']);
+    let finishPost!: (post: ReturnType<typeof dashboardPost>) => void;
+    let startPost!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startPost = resolve;
+    });
+    const submitted = new Promise<ReturnType<typeof dashboardPost>>(
+      (resolve) => {
+        finishPost = resolve;
+      }
+    );
+    reddit.submitCustomPost.mockImplementationOnce(() => {
+      startPost();
+      return submitted;
+    });
+
+    const first = menu.request(requestMenu('/settings'));
+    await started;
+    const concurrent = await menu.request(requestMenu('/settings'));
+    finishPost(dashboardPost());
+
+    await expect((await first).json()).resolves.toHaveProperty('navigateTo');
+    await expect(concurrent.json()).resolves.toHaveProperty('showToast');
+    const retry = await menu.request(requestMenu('/settings'));
+    await expect(retry.json()).resolves.toHaveProperty('navigateTo');
+    expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
+  });
+
   it('navigates to the stored dashboard with saved History bootstrap state', async () => {
     const { menu, redis } = await loadMenu(['posts']);
     await saveDashboardRecord(redis);

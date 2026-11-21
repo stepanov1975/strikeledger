@@ -12,6 +12,8 @@ import {
 import { getUserKey } from '../core/identity';
 import { runLedgerCleanup } from '../core/ledgerCleanup';
 import {
+  canFinishReversalDelivery,
+  getDisplayedSideEffects,
   isEnforcementInProgress,
   LedgerRepository,
 } from '../core/ledgerRepository';
@@ -293,7 +295,8 @@ const serializeEntry = (
   createdAtMs: entry.createdAtMs,
   status: entry.status,
   enforcementInProgress: isEnforcementInProgress(entry, nowMs),
-  sideEffects: entry.sideEffects,
+  canFinishReversalDelivery: canFinishReversalDelivery(entry),
+  sideEffects: getDisplayedSideEffects(entry, nowMs),
   publicCommentId: entry.publicCommentId,
   modNoteId: entry.modNoteId,
   userNoticeId: entry.userNoticeId,
@@ -608,33 +611,33 @@ api.get('/history', async (c) => {
     return c.json({ error: 'invalid_offset' }, 400);
   }
 
-  const userKeys = getContextUserKeys(context);
+  const page = context.userKey
+    ? await ledgerRepository.getUserHistoryPage(
+        context.userKey,
+        offset,
+        HISTORY_PAGE_SIZE,
+        apiAccess.subredditName
+      )
+    : null;
   const entries =
-    userKeys.length > 0
-      ? await ledgerRepository.getUserLedgerPageForKeys(
-          userKeys,
+    page?.entries ??
+    (context.targetId
+      ? await ledgerRepository.getTargetLedgerPage(
+          context.targetId,
           offset,
           HISTORY_PAGE_SIZE + 1,
           apiAccess.subredditName
         )
-      : context.targetId
-        ? await ledgerRepository.getTargetLedgerPage(
-            context.targetId,
-            offset,
-            HISTORY_PAGE_SIZE + 1,
-            apiAccess.subredditName
-          )
-        : [];
-  const activeTotal =
-    userKeys.length > 0 && context.userKey
-      ? await ledgerRepository.recalculateActiveTotalForKeys(
-          userKeys,
-          context.userKey,
-          config,
-          nowMs,
-          apiAccess.subredditName
-        )
-      : 0;
+      : []);
+  let activeTotal = 0;
+  if (context.userKey) {
+    const cached = offset > 0
+      ? await ledgerRepository.getCachedActiveTotal(context.userKey, config, nowMs)
+      : null;
+    activeTotal = cached ?? await ledgerRepository.recalculateActiveTotalForKeys(
+      [context.userKey], context.userKey, config, nowMs, apiAccess.subredditName
+    );
+  }
   logInfo('api.history.ok', {
     subredditName: apiAccess.subredditName,
     moderatorUsername: apiAccess.access.username,
@@ -656,7 +659,11 @@ api.get('/history', async (c) => {
     entries: entries
       .slice(0, HISTORY_PAGE_SIZE)
       .map((entry) => serializeEntry(entry, nowMs, config)),
-    nextOffset: entries.length > HISTORY_PAGE_SIZE ? nextOffset : null,
+    nextOffset: page
+      ? page.nextOffset
+      : entries.length > HISTORY_PAGE_SIZE
+        ? nextOffset
+        : null,
   });
 });
 
@@ -978,7 +985,7 @@ api.post('/reverse', async (c) => {
     config.reversalNativeModNotesEnabled &&
     wantsNativeModNote;
 
-  if (!entryId || !reversalReason) {
+  if (!entryId) {
     logWarn('api.reverse.missing_fields', {
       subredditName: apiAccess.subredditName,
       moderatorUsername: apiAccess.access.username,
@@ -1002,6 +1009,10 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'not_found' }, 404);
   }
 
+  if (!reversalReason && existingEntry.status !== 'reversed') {
+    return c.json({ error: 'missing_required_fields' }, 400);
+  }
+
   const nowMs = Date.now();
   const reversalContext = await getAuthorizedViewContext(
     trimString(payload.contextToken) ?? undefined,
@@ -1013,7 +1024,8 @@ api.post('/reverse', async (c) => {
     entryId,
     reversedAtMs: nowMs,
     reversedBy: apiAccess.access.username,
-    reversalReason,
+    reversalReason: reversalReason ?? '',
+    addNativeModNote,
     ...(reversalNote ? { reversalNote } : {}),
     userKeys: reversalUserScope.userKeys,
     cacheUserKey: reversalUserScope.cacheUserKey,
@@ -1039,24 +1051,32 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'enforcement_in_progress' }, 409);
   }
 
-  if (result.status === 'already_reversed') {
+  const claimed = canFinishReversalDelivery(result.entry)
+    ? await ledgerRepository.claimReversalDelivery(entryId)
+    : null;
+  if (!claimed) {
+    const current =
+      (await ledgerRepository.getLedgerEntry(entryId)) ?? result.entry;
     logInfo(
-      'api.reverse.already_reversed',
-      buildReversalLogDetails(result.entry, result.activeTotal)
+      result.status === 'reversed'
+        ? 'api.reverse.ok'
+        : 'api.reverse.already_reversed',
+      buildReversalLogDetails(current, result.activeTotal)
     );
     return c.json({
-      status: 'already_reversed',
+      status: result.status,
       activeTotal: result.activeTotal,
-      entry: serializeEntry(result.entry, nowMs, config),
+      entry: serializeEntry(current, nowMs, config),
+      sideEffects: getDisplayedSideEffects(current, nowMs),
     });
   }
 
   const updatedEntry = await executeReversalSideEffects({
-    entry: result.entry,
+    entry: claimed,
     activeTotal: result.activeTotal,
     reddit,
     config,
-    addNativeModNote,
+    addNativeModNote: claimed.sideEffects.reversalModNote === 'pending',
     persistEntry: async (checkpointEntry) => {
       await ledgerRepository.updateLedgerEntrySideEffects(checkpointEntry);
     },

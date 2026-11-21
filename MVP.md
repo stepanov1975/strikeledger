@@ -228,7 +228,7 @@ Moderator-entered usernames in Admin lookup are convenience inputs only. The ser
 - Default decay subtracts `1` active point every `30` days.
 - Decay amount and interval are configurable.
 - Decay setting changes apply retroactively when totals are recalculated.
-- Recalculate totals from non-reversed ledger entries whenever enforcement, reversal, History, or exact expanded workflows need them. Inline Profile preview may read the rebuildable active-total cache and fall back to the generic launcher when that cached value is unavailable.
+- Recalculate totals from non-reversed ledger entries for enforcement, reversal, and the first History page. Later History pages may reuse a current active-total cache entry and recalculate on a miss. Inline Profile preview reads the same rebuildable cache and falls back to the generic launcher when that cached value is unavailable.
 - Store active total as a rebuildable cache and overwrite it after recalculation.
 
 Default step decay examples:
@@ -280,6 +280,8 @@ The reversal confirmation UI includes:
 - Required reversal reason.
 - Optional internal moderator note.
 - Checkbox to add a native Reddit mod note, default on when mod notes are enabled.
+
+If delivery has yet to begin after the ledger reversal is saved, History offers `Finish reversal`. Only one request may claim delivery. After an interrupted delivery, History shows any effects left pending as `unconfirmed` once the request window passes.
 
 Expected result:
 
@@ -632,7 +634,7 @@ The active-total cache is rebuildable and must not be the reason durable ledger 
 
 Native Reddit mod notes are a secondary moderation trail, not the source of truth, because the app needs structured data for history, reversal, scoring, and settings audit.
 
-The app runs a scheduled account deletion check over `users:tracked`. It looks up each due `t2_*` account and, when the profile is unavailable, checks warning and reversal Modmail notices in bounded pages for explicit deletion of the same participant ID. An unreadable notice does not stop the search. The page offset allows later runs to reach older notices. A missing profile can also indicate suspension. Unconfirmed accounts retain their ledger and are checked again. Both existing and unconfirmed accounts have expired form and view contexts removed. Confirmed deletions remove the ledger, user identifiers, active total, form nonces, view contexts, and related claims and indexes. A confirmation marker allows bounded deletion to resume across runs and is removed when cleanup finishes.
+Account deletion cleanup is best effort and uses the existing hourly check over `users:tracked`. The check looks up each due `t2_*` account and, when the profile is unavailable, checks existing warning and reversal Modmail notices in bounded pages for explicit deletion of the same participant ID. It skips unreadable notices and saves the page offset so later runs can reach older notices. A missing profile can also indicate suspension. If deletion remains unconfirmed, including when private notices were disabled, the ledger and identifying data remain subject to normal retention. Both existing and unconfirmed accounts have expired form and view contexts removed. Confirmed deletions remove ledger entries, user identifiers, active totals, indexed form nonces and view contexts, and related claims and indexes. A confirmation marker allows bounded cleanup to resume across hourly runs and is removed when cleanup finishes.
 
 The `onPostDelete` and `onCommentDelete` triggers clear stored `targetPermalink` values and set `targetDeletedAtMs` while preserving the moderation audit entry. Post deletion scrubs the post, including legacy rows in the target index, and the comments indexed under it. Direct target rows move to the scrubbed target index, which History also reads. Each trigger records the work before starting so the scheduled `targetDeleteScrub` task can continue an interrupted scrub. Keep these triggers or provide equivalent compliance coverage.
 

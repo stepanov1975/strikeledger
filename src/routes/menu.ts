@@ -69,7 +69,7 @@ const getStoredDashboardPost = async (
   try {
     const post = await reddit.getPostById(record.postId as T3);
     if (post.subredditName.toLowerCase() !== subredditName.toLowerCase()) {
-      await dashboardRepository.clearDashboardPost();
+      await dashboardRepository.clearDashboardPost(record.postId);
       return null;
     }
 
@@ -80,7 +80,7 @@ const getStoredDashboardPost = async (
         subredditName,
         postId: record.postId,
       });
-      await dashboardRepository.clearDashboardPost();
+      await dashboardRepository.clearDashboardPost(record.postId);
       return null;
     }
 
@@ -99,7 +99,13 @@ const getStoredDashboardPost = async (
 const createDashboardPost = async (
   subredditName: string,
   nowMs: number
-): Promise<DashboardPost> => {
+): Promise<DashboardPost | null> => {
+  const dashboardRepository = getDashboardRepository();
+  const claim = await dashboardRepository.claimDashboardPostCreation(subredditName);
+  if (!claim) {
+    return null;
+  }
+
   const post = await reddit.submitCustomPost({
     subredditName,
     title: 'StrikeLedger dashboard',
@@ -109,12 +115,15 @@ const createDashboardPost = async (
     },
   });
 
-  await getDashboardRepository().saveDashboardPost({
-    postId: post.id,
-    subredditName,
-    createdAtMs: nowMs,
-    updatedAtMs: nowMs,
-  });
+  await dashboardRepository.completeDashboardPostCreation(
+    {
+      postId: post.id,
+      subredditName,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    },
+    claim
+  );
   logInfo('dashboard.post_created', {
     subredditName,
     postId: post.id,
@@ -144,7 +153,27 @@ const resolveDashboardPost = async (
   }
 
   if (allowCreate && access.canManage) {
-    return { post: await createDashboardPost(subredditName, nowMs) };
+    try {
+      const post = (await createDashboardPost(subredditName, nowMs)) ??
+        (await getStoredDashboardPost(subredditName));
+      if (post) {
+        return { post };
+      }
+      return {
+        response: {
+          showToast:
+            'StrikeLedger dashboard setup is in progress. Please try again shortly.',
+        },
+      };
+    } catch (error) {
+      logError('dashboard.post_create_failed', { subredditName }, error);
+      return {
+        response: {
+          showToast:
+            'StrikeLedger could not set up the dashboard. Please try again shortly.',
+        },
+      };
+    }
   }
 
   logWarn('dashboard.post_missing', {

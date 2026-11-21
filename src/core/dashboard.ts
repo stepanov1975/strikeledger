@@ -39,6 +39,8 @@ export type DashboardBootstrapRecord = {
 };
 
 const dashboardPostKey = 'dashboard_post_id';
+const dashboardPostCreationKey = 'dashboard_post_creation';
+const DASHBOARD_POST_CREATION_TTL_MS = 60_000;
 const dashboardBootstrapKey = (
   subredditName: string,
   moderatorUsername: string
@@ -92,8 +94,52 @@ export class DashboardRepository {
       : null;
   }
 
-  async clearDashboardPost(): Promise<void> {
-    await this.store.del(dashboardPostKey);
+  async clearDashboardPost(postId: string): Promise<void> {
+    await this.store.runTransaction([dashboardPostKey], async () => {
+      const record = parseJson<DashboardPostRecord>(
+        await this.store.get(dashboardPostKey)
+      );
+      if (record?.postId === postId) {
+        await this.store.del(dashboardPostKey);
+      }
+    });
+  }
+
+  async claimDashboardPostCreation(
+    subredditName: string
+  ): Promise<string | null> {
+    const claim = crypto.randomUUID();
+    return this.store.runTransaction(
+      [dashboardPostKey, dashboardPostCreationKey],
+      async () => {
+        if (
+          (await this.getDashboardPost(subredditName)) ||
+          (await this.store.get(dashboardPostCreationKey))
+        ) {
+          return null;
+        }
+        await this.store.set(dashboardPostCreationKey, claim, {
+          expiresAtMs: Date.now() + DASHBOARD_POST_CREATION_TTL_MS,
+        });
+        return claim;
+      }
+    );
+  }
+
+  async completeDashboardPostCreation(
+    record: DashboardPostRecord,
+    claim: string
+  ): Promise<void> {
+    await this.store.runTransaction(
+      [dashboardPostKey, dashboardPostCreationKey],
+      async () => {
+        if ((await this.store.get(dashboardPostCreationKey)) !== claim) {
+          throw new Error('StrikeLedger dashboard creation claim expired.');
+        }
+        await this.saveDashboardPost(record);
+        await this.store.del(dashboardPostCreationKey);
+      }
+    );
   }
 
   async saveViewContext(record: ViewContextRecord): Promise<void> {

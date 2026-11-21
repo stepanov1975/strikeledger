@@ -98,12 +98,22 @@ export class DevvitRedisStore implements RedisStore {
     stop: number,
     options: ZRangeOptions = {}
   ): Promise<string[]> {
-    const members = await this.redis.zRange(key, start, stop, {
+    return (await this.zRangeWithScores(key, start, stop, options)).map(
+      ({ member }) => member
+    );
+  }
+
+  async zRangeWithScores(
+    key: string,
+    start: number,
+    stop: number,
+    options: ZRangeOptions = {}
+  ): Promise<ZMember[]> {
+    return this.redis.zRange(key, start, stop, {
       by: options.by ?? 'rank',
       ...(options.reverse !== undefined ? { reverse: options.reverse } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     });
-    return members.map((member) => member.member);
   }
 
   async runTransaction<T>(

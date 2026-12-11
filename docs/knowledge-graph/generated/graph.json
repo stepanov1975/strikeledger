@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-21T19:41:50.874Z",
+  "generatedAt": "2026-12-11T20:26:48.823Z",
   "nodes": [
     {
       "id": "MVP.md",
@@ -1942,6 +1942,24 @@
       ]
     },
     {
+      "id": "src/core/historyCursor.ts",
+      "kind": "module",
+      "layer": "core",
+      "exports": [
+        "HistoryCursor",
+        "compareIndexedEntries",
+        "encodeHistoryCursor",
+        "findHistoryCursorOffset",
+        "parseHistoryCursor"
+      ],
+      "imports": [
+        "src/core/domain.ts",
+        "src/core/redisStore.ts"
+      ],
+      "tests": [],
+      "curatedDocs": []
+    },
+    {
       "id": "src/core/idempotency.test.ts",
       "kind": "module",
       "layer": "core",
@@ -2022,7 +2040,12 @@
       "layer": "core",
       "exports": [],
       "imports": [
-        "src/core/ledgerCleanup.ts"
+        "src/core/configRepository.ts",
+        "src/core/domain.ts",
+        "src/core/ledgerCleanup.ts",
+        "src/core/ledgerRepository.ts",
+        "src/core/redisStore.ts",
+        "src/core/scoring.ts"
       ],
       "tests": [],
       "curatedDocs": [
@@ -2113,6 +2136,7 @@
         "src/core/config.ts",
         "src/core/configRepository.ts",
         "src/core/domain.ts",
+        "src/core/historyCursor.ts",
         "src/core/idempotency.ts",
         "src/core/logging.ts",
         "src/core/redisStore.ts",
@@ -2406,6 +2430,7 @@
         "src/core/dashboard.ts",
         "src/core/devvitRedisStore.ts",
         "src/core/domain.ts",
+        "src/core/historyCursor.ts",
         "src/core/identity.ts",
         "src/core/ledgerCleanup.ts",
         "src/core/ledgerRepository.ts",
@@ -4855,6 +4880,16 @@
       "kind": "imports"
     },
     {
+      "from": "src/core/historyCursor.ts",
+      "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/historyCursor.ts",
+      "to": "src/core/redisStore.ts",
+      "kind": "imports"
+    },
+    {
       "from": "src/core/idempotency.test.ts",
       "to": "src/core/idempotency.ts",
       "kind": "imports"
@@ -4876,7 +4911,32 @@
     },
     {
       "from": "src/core/ledgerCleanup.test.ts",
+      "to": "src/core/configRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerCleanup.test.ts",
+      "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerCleanup.test.ts",
       "to": "src/core/ledgerCleanup.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerCleanup.test.ts",
+      "to": "src/core/ledgerRepository.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerCleanup.test.ts",
+      "to": "src/core/redisStore.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerCleanup.test.ts",
+      "to": "src/core/scoring.ts",
       "kind": "imports"
     },
     {
@@ -4942,6 +5002,11 @@
     {
       "from": "src/core/ledgerRepository.ts",
       "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/core/ledgerRepository.ts",
+      "to": "src/core/historyCursor.ts",
       "kind": "imports"
     },
     {
@@ -5127,6 +5192,11 @@
     {
       "from": "src/routes/api.ts",
       "to": "src/core/domain.ts",
+      "kind": "imports"
+    },
+    {
+      "from": "src/routes/api.ts",
+      "to": "src/core/historyCursor.ts",
       "kind": "imports"
     },
     {

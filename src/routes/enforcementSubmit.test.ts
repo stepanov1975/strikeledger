@@ -163,6 +163,36 @@ const createHarness = (
 };
 
 describe('handleEnforcementSubmit', () => {
+  it.each([false, true])('reports an uncertain save and avoids replay when the write response is lost (committed: %s)', async (committed) => {
+    const harness = createHarness();
+    await harness.repository.saveFormNonce(buildNonce());
+    const transact = harness.store.runTransaction.bind(harness.store);
+    vi.spyOn(harness.store, 'runTransaction').mockImplementation(async (keys, operation) => {
+      if (keys.includes('ledger_entry:entry-1')) {
+        if (committed) {
+          await transact(keys, operation);
+        }
+        throw new Error('Redis write response unavailable.');
+      }
+      return transact(keys, operation);
+    });
+
+    const submit = () => handleEnforcementSubmit(
+      { formNonce: 'nonce-1', ruleId: 'rule-general' },
+      harness.dependencies
+    );
+    await expect(submit()).resolves.toMatchObject({
+      showToast: expect.stringContaining('could not confirm that the strike was saved'),
+    });
+    if (committed) {
+      await expect(submit()).resolves.toMatchObject({
+        showToast: expect.stringContaining('Reddit actions are pending or unconfirmed'),
+      });
+    }
+    expect(harness.post.addComment).not.toHaveBeenCalled();
+    expect(harness.post.remove).not.toHaveBeenCalled();
+  });
+
   it('does not resolve installation scope for incomplete or expired submissions', async () => {
     const harness = createHarness();
     await expect(
@@ -766,6 +796,23 @@ describe('handleEnforcementSubmit', () => {
     await expect(
       harness.repository.getLedgerEntry('entry-1')
     ).resolves.toBeNull();
+  });
+
+  it('blocks a comment on a deleted parent even after the deletion marker expires', async () => {
+    const parentPost = buildPost(buildPublicComment(), { id: 't3_parent' });
+    Object.assign(parentPost, { removedByCategory: 'deleted' });
+    const harness = createHarness({ parentPost });
+    await harness.repository.saveFormNonce(
+      buildNonce({ targetId: 't1_target', targetKind: 'comment' })
+    );
+
+    const response = await handleEnforcementSubmit(
+      { formNonce: 'nonce-1', ruleId: 'rule-general' },
+      harness.dependencies
+    );
+    expect(response.showToast).toBe('Comments on deleted posts cannot be warned.');
+    expect(harness.comment.reply).not.toHaveBeenCalled();
+    await expect(harness.repository.getLedgerEntry('entry-1')).resolves.toBeNull();
   });
 
   it('blocks comments on locked parent posts before ledger creation', async () => {

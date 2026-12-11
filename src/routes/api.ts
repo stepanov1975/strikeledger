@@ -9,6 +9,7 @@ import {
   type LedgerEntry,
   type StrikeLedgerConfig,
 } from '../core/domain';
+import { encodeHistoryCursor, parseHistoryCursor } from '../core/historyCursor';
 import { getUserKey } from '../core/identity';
 import { runLedgerCleanup } from '../core/ledgerCleanup';
 import {
@@ -260,6 +261,7 @@ const serializeEntry = (
   originalPoints: entry.originalPoints,
   activePoints: calculateActivePoints(entry, config, nowMs),
   moderatorUsername: entry.moderatorUsername,
+  moderatorNote: entry.moderatorNote,
   createdAtMs: entry.createdAtMs,
   status: entry.status,
   enforcementInProgress: isEnforcementInProgress(entry, nowMs),
@@ -270,6 +272,7 @@ const serializeEntry = (
   userNoticeId: entry.userNoticeId,
   reversedAtMs: entry.reversedAtMs,
   reversedBy: entry.reversedBy,
+  reversalSideEffectsStartedBy: entry.reversalSideEffectsStartedBy,
   reversalReason: entry.reversalReason,
   reversalNote: entry.reversalNote,
 });
@@ -286,11 +289,14 @@ const serializeSelfSummaryEntry = (
 
 const buildReversalLogDetails = (
   entry: LedgerEntry,
-  activeTotal: number
+  activeTotal: number,
+  moderatorUsername: string
 ): LogDetails => ({
   entryId: entry.entryId,
   subredditName: entry.subredditName,
-  moderatorUsername: entry.reversedBy,
+  moderatorUsername,
+  reversedBy: entry.reversedBy,
+  reversalSideEffectsStartedBy: entry.reversalSideEffectsStartedBy,
   username: entry.username,
   userKey: entry.userKey,
   targetId: entry.targetId,
@@ -363,16 +369,25 @@ api.get('/bootstrap', async (c) => {
   }
 
   const { dashboardRepository } = getRepositories();
+  const previewToken = c.req.query('contextToken') || undefined;
+  if (
+    previewToken &&
+    !(await getAuthorizedViewContext(previewToken, subredditName, dashboardRepository))
+  ) {
+    return c.json({ error: 'invalid_context' }, 404);
+  }
   const bootstrap = await dashboardRepository.consumeDashboardBootstrap(
     subredditName,
-    access.username
+    access.username,
+    previewToken
   );
-  const view = bootstrap?.view ?? 'settings';
+  const contextToken = previewToken ?? bootstrap?.contextToken;
+  const view = previewToken ? 'history' : bootstrap?.view ?? 'settings';
   logInfo('api.bootstrap.ok', {
     view,
     subredditName,
     moderatorUsername: access.username,
-    hasContextToken: bootstrap?.contextToken !== undefined,
+    hasContextToken: contextToken !== undefined,
   });
 
   return c.json({
@@ -380,10 +395,8 @@ api.get('/bootstrap', async (c) => {
     subredditName,
     currentUsername: access.username,
     moderatorUsername: access.username,
-    hasPendingBootstrap: bootstrap !== null,
-    ...(bootstrap?.contextToken !== undefined
-      ? { contextToken: bootstrap.contextToken }
-      : {}),
+    hasPendingBootstrap: Boolean(previewToken) || bootstrap !== null,
+    ...(contextToken ? { contextToken } : {}),
   });
 });
 
@@ -442,12 +455,15 @@ api.get('/inline-profile-preview', async (c) => {
     return c.json(unavailable);
   }
 
-  const { entries, hasMoreEntries } =
+  const { entries, hasMoreEntries, incomplete } =
     await ledgerRepository.getUserLedgerPreview(
       profileContext.userKey,
       subredditName,
       INLINE_PROFILE_SUMMARY_ENTRY_LIMIT
     );
+  if (incomplete) {
+    return c.json(unavailable);
+  }
   const summary = buildProfileSummary(
     entries,
     activeTotal,
@@ -490,13 +506,14 @@ api.get('/self-summary', async (c) => {
   const { configRepository, ledgerRepository } = getRepositories();
   const config = await configRepository.getConfig();
   const nowMs = Date.now();
-  const { activeTotal, entries } = await ledgerRepository.getUserLedgerView(
-    userKey,
-    subredditName,
-    config,
-    nowMs,
-    { pageSize: SELF_HISTORY_LIMIT, includeNextOffset: false }
-  );
+  const { activeTotal, entries, incomplete } =
+    await ledgerRepository.getUserLedgerView(
+      userKey,
+      subredditName,
+      config,
+      nowMs,
+      { pageSize: SELF_HISTORY_LIMIT, includeNextOffset: false }
+    );
 
   logInfo('api.self_summary.ok', {
     subredditName,
@@ -509,6 +526,7 @@ api.get('/self-summary', async (c) => {
     subredditName,
     username: user.username,
     activeTotal,
+    ...(incomplete ? { incomplete } : {}),
     entries: entries.map((entry) =>
       serializeSelfSummaryEntry(entry, nowMs, config)
     ),
@@ -562,6 +580,11 @@ api.get('/history', async (c) => {
     });
     return c.json({ error: 'invalid_offset' }, 400);
   }
+  const cursorInput = c.req.query('cursor');
+  const cursor = cursorInput === undefined ? null : parseHistoryCursor(cursorInput);
+  if (cursorInput !== undefined && (!cursor || offset !== 0)) {
+    return c.json({ error: 'invalid_cursor' }, 400);
+  }
 
   const config = await configRepository.getConfig();
   const nowMs = Date.now();
@@ -570,9 +593,9 @@ api.get('/history', async (c) => {
     : context.targetId
       ? { targetId: context.targetId }
       : null;
-  let page: { entries: LedgerEntry[]; nextOffset: number | null };
-  let activeTotal = 0;
-  if (context.userKey && offset === 0) {
+  let page: Awaited<ReturnType<LedgerRepository['getHistoryPage']>>;
+  let activeTotal: number | null = null;
+  if (context.userKey && offset === 0 && !cursor) {
     const view = await ledgerRepository.getUserLedgerView(
       context.userKey,
       apiAccess.subredditName,
@@ -587,7 +610,7 @@ api.get('/history', async (c) => {
       page = scope
         ? await ledgerRepository.getHistoryPage(
             scope,
-            offset,
+            cursor ?? offset,
             HISTORY_PAGE_SIZE,
             apiAccess.subredditName
           )
@@ -620,7 +643,8 @@ api.get('/history', async (c) => {
         ));
     }
   }
-  const { entries, nextOffset } = page;
+  const { entries, nextOffset, incomplete } = page;
+  const lastEntry = entries.at(-1);
   logInfo('api.history.ok', {
     subredditName: apiAccess.subredditName,
     moderatorUsername: apiAccess.access.username,
@@ -635,11 +659,15 @@ api.get('/history', async (c) => {
   return c.json({
     context,
     activeTotal,
+    ...(incomplete ? { incomplete } : {}),
     canReverse: apiAccess.access.canEnforce,
     canAddReversalModNote:
       config.nativeModNotesEnabled && config.reversalNativeModNotesEnabled,
     entries: entries.map((entry) => serializeEntry(entry, nowMs, config)),
     nextOffset,
+    ...(nextOffset !== null && lastEntry
+      ? { nextCursor: encodeHistoryCursor(lastEntry) }
+      : {}),
   });
 });
 
@@ -989,6 +1017,10 @@ api.post('/reverse', async (c) => {
     return c.json({ error: 'missing_required_fields' }, 400);
   }
 
+  if (result.status === 'write_unconfirmed') {
+    return c.json({ error: 'reversal_write_unconfirmed' }, 503);
+  }
+
   if (result.status === 'enforcement_in_progress') {
     logWarn('api.reverse.enforcement_in_progress', {
       subredditName: apiAccess.subredditName,
@@ -1006,7 +1038,11 @@ api.post('/reverse', async (c) => {
     result.status === 'reversed'
       ? 'api.reverse.ok'
       : 'api.reverse.already_reversed',
-    buildReversalLogDetails(result.entry, result.activeTotal)
+    buildReversalLogDetails(
+      result.entry,
+      result.activeTotal,
+      apiAccess.access.username
+    )
   );
 
   return c.json({

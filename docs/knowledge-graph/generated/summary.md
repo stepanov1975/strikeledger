@@ -8,7 +8,7 @@ Generated from source analysis and docs/knowledge-graph/annotations.json.
 - document: 13
 - file: 4
 - invariant: 11
-- module: 65
+- module: 66
 - platformFact: 4
 - reviewPack: 2
 - route: 38

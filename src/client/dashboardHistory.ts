@@ -26,6 +26,7 @@ type LedgerEntryRow = {
   originalPoints: number;
   activePoints: number;
   moderatorUsername: string;
+  moderatorNote?: string;
   createdAtMs: number;
   status: string;
   enforcementInProgress?: boolean;
@@ -33,17 +34,20 @@ type LedgerEntryRow = {
   sideEffects: SideEffects;
   reversedAtMs?: number;
   reversedBy?: string;
+  reversalSideEffectsStartedBy?: string;
   reversalReason?: string;
   reversalNote?: string;
 };
 
 type HistoryResponse = {
   context: ViewContext;
-  activeTotal: number;
+  activeTotal: number | null;
+  incomplete?: true;
   canReverse: boolean;
   canAddReversalModNote: boolean;
   entries: LedgerEntryRow[];
   nextOffset: number | null;
+  nextCursor?: string;
 };
 
 type ReverseResponse = {
@@ -88,6 +92,10 @@ const formatReversalSummary = (entry: LedgerEntryRow): string | null => {
     entry.reversalReason ? `Reason: ${entry.reversalReason}` : null,
     entry.reversalNote ? `Note: ${entry.reversalNote}` : null,
     entry.reversedBy ? `By: u/${entry.reversedBy}` : null,
+    entry.reversalSideEffectsStartedBy &&
+    entry.reversalSideEffectsStartedBy !== entry.reversedBy
+      ? `Delivery started by u/${entry.reversalSideEffectsStartedBy}`
+      : null,
   ].filter((part): part is string => part !== null);
 
   return parts.length > 0 ? parts.join(' · ') : null;
@@ -153,6 +161,9 @@ const renderCompactEntryList = (
       details
     );
 
+    if (entry.moderatorNote) {
+      card.append(create('div', 'compact-entry-note', `Moderator note: ${entry.moderatorNote}`));
+    }
     const reversalSummary = formatReversalSummary(entry);
     if (reversalSummary) {
       card.append(create('div', 'compact-entry-note', reversalSummary));
@@ -241,9 +252,13 @@ const renderEntryTable = (
       targetCell.append(targetLink);
     }
 
+    const moderatorCell = create('td', undefined, entry.moderatorUsername);
+    if (entry.moderatorNote) {
+      moderatorCell.append(create('div', 'cell-note', `Moderator note: ${entry.moderatorNote}`));
+    }
     row.append(
       targetCell,
-      create('td', undefined, entry.moderatorUsername),
+      moderatorCell,
       create('td', undefined, sideEffectSummary(entry.sideEffects))
     );
 
@@ -404,18 +419,27 @@ export const loadDashboardHistory = async ({
   const renderHistory = (page: HistoryResponse) => {
     const children: HTMLElement[] = [
       renderToolbar('History', formatTargetUser(page.context)),
-      renderMetrics([['Active total', page.activeTotal]]),
+      renderMetrics([['Active total', page.activeTotal ?? 'Unavailable']]),
     ];
 
     if (historyNotice) {
       children.push(create('div', 'notice', historyNotice));
+    }
+    if (page.incomplete) {
+      children.push(create('div', 'notice', 'Some ledger entries could not be read.'));
     }
     if (reversalError.textContent) {
       children.push(reversalError);
     }
 
     if (page.entries.length === 0) {
-      children.push(create('div', 'empty', 'No ledger entries.'));
+      children.push(
+        create(
+          'div',
+          'empty',
+          page.incomplete ? 'No readable ledger entries.' : 'No ledger entries.'
+        )
+      );
     } else {
       children.push(
         renderEntryTable(page.entries, {
@@ -430,10 +454,10 @@ export const loadDashboardHistory = async ({
       );
     }
 
-    if (page.nextOffset !== null) {
+    const continuation = page.nextCursor ?? page.nextOffset;
+    if (continuation !== null) {
       const loadMore = create('button', 'load-more', 'Load more');
       loadMore.type = 'button';
-      const offset = page.nextOffset;
       const pageError = create('div', 'error');
       pageError.hidden = true;
       pageError.setAttribute('role', 'alert');
@@ -441,7 +465,7 @@ export const loadDashboardHistory = async ({
         loadMore.disabled = true;
         pageError.hidden = true;
         try {
-          await loadPage(offset);
+          await loadPage(continuation);
         } catch (error) {
           if (isCurrent() && loadMore.isConnected) {
             pageError.textContent =
@@ -460,19 +484,24 @@ export const loadDashboardHistory = async ({
     main.replaceChildren(...children);
   };
 
-  const loadPage = async (offset: number) => {
+  const loadPage = async (continuation: number | string) => {
     if (!isCurrent()) {
       return;
     }
 
-    const params = new URLSearchParams({ offset: String(offset) });
+    const firstPage = continuation === 0;
+    const params = new URLSearchParams(
+      typeof continuation === 'string'
+        ? { cursor: continuation }
+        : { offset: String(continuation) }
+    );
     if ('contextToken' in selection) {
       params.set('contextToken', selection.contextToken);
     } else {
       params.set(selection.keyField, selection.value);
     }
 
-    if (offset === 0) {
+    if (firstPage) {
       reloadGeneration += 1;
     }
     const generation = reloadGeneration;
@@ -480,8 +509,7 @@ export const loadDashboardHistory = async ({
     const isCurrentLoad = () =>
       isCurrent() &&
       generation === reloadGeneration &&
-      (offset === 0 ||
-        (pageAtStart?.nextOffset === offset && currentPage === pageAtStart));
+      (firstPage || currentPage === pageAtStart);
 
     let response: HistoryResponse;
     try {
@@ -497,9 +525,12 @@ export const loadDashboardHistory = async ({
     }
 
     currentPage =
-      offset > 0 && pageAtStart
+      !firstPage && pageAtStart
         ? {
             ...response,
+            activeTotal:
+              pageAtStart.activeTotal === null ? null : response.activeTotal,
+            ...(pageAtStart.incomplete ? { incomplete: true } : {}),
             entries: [...pageAtStart.entries, ...response.entries],
           }
         : response;
@@ -545,6 +576,16 @@ export const loadDashboardHistory = async ({
 
       if (response.status === 409) {
         throw new Error('Enforcement is still in progress. Try again shortly.');
+      }
+      if (response.status === 503) {
+        const failure = await response.json().catch(() => null);
+        if (failure?.error === 'reversal_write_unconfirmed') {
+          notice =
+            'StrikeLedger could not confirm the reversal save. Review History before retrying.';
+          historyNotice = notice;
+          await loadPage(0);
+          return;
+        }
       }
       if (!response.ok) {
         throw new Error(`Reversal failed with ${response.status}.`);

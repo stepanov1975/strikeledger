@@ -38,7 +38,7 @@ The MVP UI launch path is a StrikeLedger dashboard custom post/webview entrypoin
 Implementation decision:
 
 - `devvit.json` must define a `post.dir` and a `dashboard` entrypoint.
-- The subreddit-level `StrikeLedger: Admin` menu handler checks for a stored dashboard post ID. If one exists and is readable, it navigates to that post. If none exists, a moderator with `all` permission can create it with `reddit.submitCustomPost({ subredditName, title, entry: 'dashboard' })`; the returned post ID is stored in Redis.
+- The subreddit-level `StrikeLedger: Admin` menu handler checks for a stored dashboard post ID. If one exists and is readable, it navigates to that post. If none exists, a moderator with `all` permission can create it with `reddit.submitCustomPost`. The app records a creation token in Redis before publishing and includes that token in the dashboard post data. If the post ID cannot be saved, a later setup attempt checks recent posts by the app account for that token before publishing again.
 - History and profile menu handlers store a pending view request in Redis keyed by subreddit and moderator username, then navigate to the dashboard post. Inline mode must not call `/api/bootstrap`, because doing so would consume the pending menu launch before the moderator opens the expanded dashboard. Inline Profile preview uses a non-consuming, bounded preview route. The expanded dashboard client calls `/api/bootstrap` when entering expanded mode to resolve the current moderator's pending view request, and duplicate expanded-mode callbacks in the same client session must not consume bootstrap state a second time. Query parameters are optional hints only.
 - The dashboard post is a launch surface, not an authorization boundary. Do not store ledger data, user identities, or target context in custom-post `postData`. Logged-in non-moderators who open the dashboard post and launch expanded mode get a limited view. Moderator-only data remains hidden because protected API routes re-check access server-side.
 
@@ -109,6 +109,7 @@ All enforcement preconditions are checked before ledger creation. If a precondit
 - Block if a usable `authorId` is unavailable at form open or no longer matches at submit time.
 - No enforcement action can apply to locked content.
 - For comments, check both comment locked state and parent post locked state when possible.
+- Block a comment warning when the refetched parent post is marked as deleted, even after the temporary deletion marker expires.
 - `Warn` can apply to already removed or already NSFW content if the author is identifiable and the target is not locked.
 - `Warn and remove` cannot apply to already removed content.
 - `Warn and mark NSFW` cannot apply to already NSFW posts.
@@ -338,6 +339,8 @@ Tokens expire after 15 minutes, can be reused until expiry, and are read-only. T
 
 Dashboard bootstrap records are stored separately from context tokens, keyed by subreddit and moderator username. They contain the selected `view`, optional `contextToken`, and `createdAtMs`; they expire after 15 minutes and are consumed or overwritten by the next menu launch for that moderator.
 
+An inline Profile or History launcher passes its own context token through expansion. Bootstrap validates the selected context and consumes only a matching pending launch. An expired selection must never open a different author's pending request.
+
 ### History View
 
 History is moderator-only and shows:
@@ -351,11 +354,13 @@ History is moderator-only and shows:
 - Active points after decay.
 - Status: `Active` or `Reversed`.
 - Target link.
-- Moderator username.
+- Moderator username and optional internal warning note, visible only to moderators.
 - Side-effect status summary.
 - Reverse action for active entries.
 
-History shows the latest `25` entries by default and supports load-more pagination from the Redis sorted-set index. On narrow/mobile layouts, History renders the same moderator entry data as compact cards with date, rule, action/status, points, target link, moderator, side-effect summary, and available reverse action.
+History shows the latest `25` entries by default and supports load-more pagination from the Redis sorted-set index. On narrow/mobile layouts, History renders the same moderator entry data as compact cards with date, rule, action/status, points, target link, moderator, side-effect summary, and available reverse action. Target-only History without an author ID shows the active total as unavailable.
+
+The dashboard continues History after the last displayed entry using its creation time and entry ID. If a ledger record is unreadable, History shows readable rows and indicates that the page is incomplete. If Active Total depends on an unreadable record, the app reports the total as unavailable.
 
 ### Inline Profile Preview
 
@@ -382,7 +387,7 @@ The limited user view is for logged-in non-moderators who open the dashboard pos
 
 The limited view is read-only and mobile-oriented. It does not show target links, moderator usernames, side-effect statuses, reversal controls, Profile metrics, Admin tools, or any other user's ledger data.
 
-`/api/self-summary` derives identity from `reddit.getCurrentUser()`, reads only the viewer's `id:{userId}` ledger key, filters results to the current subreddit, recalculates active total from the ledger, and returns only `subredditName`, `username`, `activeTotal`, and compact history rows.
+`/api/self-summary` derives identity from `reddit.getCurrentUser()`, reads only the viewer's `id:{userId}` ledger key, filters results to the current subreddit, and recalculates Active Total from the ledger. It returns `subredditName`, `username`, `activeTotal`, compact history rows, and an incomplete flag when a record could not be read.
 
 ## Configuration And Settings
 
@@ -481,6 +486,7 @@ Default first-install rule set:
 - Labels: required, max 120 characters.
 - Templates: required global public and private templates; optional rule templates; max 2000 characters.
 - Point values: integers from 0 to 100.
+- Reject unrecognized action names in submitted `pointOverrides` while keeping existing stored configurations readable.
 - Decay amount: integer from 1 to 100.
 - Native Devvit decay interval: integer from 1 to 36 days.
 - The combined decay settings must let a 100-point entry fully decay within 3650 days.
@@ -645,6 +651,8 @@ Account deletion cleanup is best effort and uses the existing hourly check over 
 The `onPostDelete` and `onCommentDelete` triggers clear stored `targetPermalink` values and set `targetDeletedAtMs` while preserving the moderation audit entry. Post deletion scrubs the post, including legacy rows in the target index, and the comments indexed under it. Direct target rows move to the scrubbed target index, which History also reads. Each trigger records the work before starting so the scheduled `targetDeleteScrub` task can continue an interrupted scrub. Keep these triggers or provide equivalent compliance coverage.
 
 Redis data is app-installation scoped. Cleanup deletes old reversed entries and old entries with no active points after the configured retention window; entries that still contribute active points are retained unless the account deletion check determines that the author account was deleted. Because bulk ledger export is not in MVP, launch documentation must warn moderators that uninstalling or reinstalling the app may remove or orphan ledger history unless Reddit provides a documented retention path.
+
+When deletion depends on point decay, cleanup re-reads the native decay settings inside the watched Redis operation before queuing the deletion. A Redis transaction retry repeats the eligibility check.
 
 Cleanup preserves unreadable ledger rows for investigation and advances to readable rows in the same index. Confirmed-account cleanup saves its purge position in the confirmation marker and verifies ownership before deleting a row. Target scrubbing keeps unreadable rows indexed and saves which source index and rank to resume.
 

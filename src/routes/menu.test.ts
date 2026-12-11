@@ -83,6 +83,10 @@ const targetPost = (overrides: Record<string, unknown> = {}) => ({
 
 const dashboardPost = (overrides: Record<string, unknown> = {}) => ({
   id: 't3_dashboard',
+  authorId: 't2_app',
+  title: 'StrikeLedger dashboard',
+  createdAt: new Date(),
+  getPostData: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
   subredditName: 'testsub',
   permalink: '/r/testsub/comments/dashboard',
   url: 'https://reddit.com/r/testsub/comments/dashboard',
@@ -123,7 +127,9 @@ const loadMenu = async (
       return target;
     }),
     getCommentById: vi.fn(async () => target),
-    submitCustomPost: vi.fn(async () => dashboard),
+    submitCustomPost: vi.fn(async (_options?: { postData?: Record<string, unknown> }) => dashboard),
+    getAppUser: vi.fn(async () => ({ id: 't2_app', username: 'strikeledger' })),
+    getPostsByUser: vi.fn(() => ({ all: vi.fn(async () => [dashboard]) })),
   };
   const settings = { getAll: vi.fn(async () => ({})) };
 
@@ -414,6 +420,50 @@ describe('menu routes', () => {
     const retry = await menu.request(requestMenu('/settings'));
     await expect(retry.json()).resolves.toHaveProperty('navigateTo');
     expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a published dashboard after its Redis finalization fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const { menu, reddit, redis } = await loadMenu(['all']);
+      const published = dashboardPost();
+      reddit.submitCustomPost.mockImplementationOnce(async (options) => {
+        published.getPostData.mockResolvedValue(options?.postData ?? {});
+        return published;
+      });
+      reddit.getPostsByUser.mockReturnValue({
+        all: vi.fn(async () => [published]),
+      });
+      const set = redis.set.bind(redis);
+      const write = vi.spyOn(redis, 'set').mockImplementation(async (key, value) => {
+        if (key === 'dashboard_post_id') {
+          throw new Error('Redis finalization unavailable.');
+        }
+        return set(key, value);
+      });
+
+      const first = await menu.request(requestMenu('/settings'));
+      await expect(first.json()).resolves.toMatchObject({
+        showToast: expect.stringContaining('could not confirm dashboard setup'),
+      });
+      write.mockRestore();
+      vi.setSystemTime(Date.now() + 61_000);
+      reddit.getPostsByUser.mockReturnValueOnce({
+        all: vi.fn(async () => { throw new Error('Reddit listing unavailable.'); }),
+      });
+      const uncertain = await menu.request(requestMenu('/settings'));
+      await expect(uncertain.json()).resolves.toMatchObject({
+        showToast: expect.stringContaining('could not confirm dashboard setup'),
+      });
+      expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
+
+      const retry = await menu.request(requestMenu('/settings'));
+      await expect(retry.json()).resolves.toHaveProperty('navigateTo');
+      expect(reddit.submitCustomPost).toHaveBeenCalledTimes(1);
+      expect(redis.values.get('dashboard_post_id')).toContain(published.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([false, true])(

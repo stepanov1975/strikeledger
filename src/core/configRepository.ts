@@ -120,7 +120,7 @@ export class ConfigRepository {
         throw new Error('Stored config contains invalid JSON.');
       }
 
-      const issues = validateConfig(storedConfig);
+      const issues = validateConfig(storedConfig, 'stored');
       if (issues.length > 0) {
         throw new Error(
           `Stored config is invalid: ${issues

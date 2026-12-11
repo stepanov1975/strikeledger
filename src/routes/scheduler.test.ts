@@ -193,7 +193,7 @@ const loadScheduler = async (subredditName?: string) => {
     settings,
   }));
   const { schedulerRoutes } = await import('./scheduler');
-  return { reddit, redis, schedulerRoutes };
+  return { reddit, redis, schedulerRoutes, settings };
 };
 
 afterEach(() => {
@@ -201,6 +201,40 @@ afterEach(() => {
 });
 
 describe('scheduler routes', () => {
+  it('checks decay again when the Redis adapter retries a cleanup transaction', async () => {
+    const nowMs = Date.UTC(2026, 10, 21);
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const { redis, schedulerRoutes, settings } = await loadScheduler('testsub');
+    const entry = buildEntry(nowMs - 365 * 24 * 60 * 60 * 1000, { originalPoints: 12 });
+    const entryKey = `ledger_entry:${entry.entryId}`;
+    await redis.set(entryKey, JSON.stringify(entry));
+    await redis.zAdd('ledger:testsub:entries', {
+      member: entry.entryId,
+      score: entry.createdAtMs,
+    });
+    const watch = redis.watch.bind(redis);
+    const conflict = await watch();
+    conflict.del.mockResolvedValue(undefined);
+    conflict.set.mockResolvedValue('OK');
+    conflict.zRem.mockResolvedValue(0);
+    conflict.exec.mockImplementationOnce(async () => {
+      settings.getAll.mockResolvedValue({ decayIntervalDays: 36 });
+      await redis.set(entryKey, JSON.stringify({ ...entry, status: 'partial' }));
+      return [];
+    });
+    vi.spyOn(redis, 'watch').mockResolvedValueOnce(conflict);
+
+    const response = await schedulerRoutes.request('/ledger-cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'ledgerCleanup' }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(conflict.exec).toHaveBeenCalledOnce();
+    await expect(redis.get(entryKey)).resolves.toContain('"status":"partial"');
+  });
+
   it.each([undefined, 'testsub'])('runs scheduled cleanup with request subreddit %s', async (subredditName) => {
     const nowMs = Date.UTC(2026, 0, 1);
     vi.useFakeTimers();

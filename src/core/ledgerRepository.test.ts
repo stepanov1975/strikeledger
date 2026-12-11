@@ -595,7 +595,7 @@ describe('LedgerRepository', () => {
       const clean = () =>
         workflow === 'retention'
           ? repo.cleanupLedger({
-              config: DEFAULT_CONFIG,
+              getConfig: () => DEFAULT_CONFIG,
               maxEntries: 1,
               nowMs,
               retentionDays: 365,
@@ -1517,7 +1517,7 @@ describe('LedgerRepository', () => {
       });
     }
     await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs: nowMs + 400 * MS_PER_DAY,
       retentionDays: 365,
@@ -1864,7 +1864,7 @@ describe('LedgerRepository', () => {
     await store.zRem('target:t1_deleted:entries', [entry.entryId]);
 
     const cleanup = {
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2404,7 +2404,7 @@ describe('LedgerRepository', () => {
     await seedEntry(store, recentActive);
 
     const result = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2450,7 +2450,7 @@ describe('LedgerRepository', () => {
     );
 
     const result = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2480,7 +2480,7 @@ describe('LedgerRepository', () => {
     });
 
     await expect(repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2508,7 +2508,7 @@ describe('LedgerRepository', () => {
     await store.set('user:id:t2_user:active_total', '1');
 
     await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2544,7 +2544,7 @@ describe('LedgerRepository', () => {
     await dashboardRepo.saveViewContext(buildViewContext());
 
     await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,
@@ -2579,14 +2579,14 @@ describe('LedgerRepository', () => {
     );
 
     const firstRun = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 1,
       nowMs,
       retentionDays: 365,
       subredditName: 'testsub',
     });
     const secondRun = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 1,
       nowMs,
       retentionDays: 365,
@@ -2620,7 +2620,7 @@ describe('LedgerRepository', () => {
 
     await expect(
       repo.cleanupLedger({
-        config: DEFAULT_CONFIG,
+        getConfig: () => DEFAULT_CONFIG,
         maxEntries: 101,
         nowMs,
         retentionDays: 365,
@@ -2667,7 +2667,7 @@ describe('LedgerRepository', () => {
         (await mGet(keys)).map((value) => value || null)
       );
     const cleanup = {
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 7,
       nowMs,
       retentionDays: 365,
@@ -2718,7 +2718,7 @@ describe('LedgerRepository', () => {
     const getNowMs = () => clock.shift() ?? 1_001;
 
     const result = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       getNowMs,
       maxEntries: 10,
       maxRuntimeMs: 1_000,
@@ -2756,7 +2756,7 @@ describe('LedgerRepository', () => {
     const getNowMs = () => clock.shift() ?? 1_001;
 
     const cleanup = {
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       maxRuntimeMs: 1_000,
       nowMs,
@@ -2797,7 +2797,7 @@ describe('LedgerRepository', () => {
     );
 
     const result = await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 2,
       nowMs,
       retentionDays: 365,
@@ -3074,7 +3074,7 @@ describe('LedgerRepository', () => {
 
     store.nowMs = nowMs;
     await repo.cleanupLedger({
-      config: DEFAULT_CONFIG,
+      getConfig: () => DEFAULT_CONFIG,
       maxEntries: 10,
       nowMs,
       retentionDays: 365,

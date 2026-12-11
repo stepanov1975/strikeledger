@@ -224,7 +224,16 @@ describe('dashboard startup', () => {
     }
   );
 
-  it('loads a History page once and reports a fetch failure inline', async () => {
+  it.each([
+    { nextPage: { nextOffset: 25 }, expectedQuery: 'offset=25' },
+    {
+      nextPage: { nextOffset: 25, nextCursor: '1000:entry-1' },
+      expectedQuery: 'cursor=1000%3Aentry-1',
+    },
+  ])('loads $expectedQuery once and reports a fetch failure inline', async ({
+    nextPage,
+    expectedQuery,
+  }) => {
     devvitClient.mode = 'expanded';
     const secondPage = deferred<Response>();
     const fetchMock = vi.fn((input: string | URL | Request) => {
@@ -232,11 +241,11 @@ describe('dashboard startup', () => {
       if (url === '/api/bootstrap') {
         return Promise.resolve(jsonResponse(expandedBootstrap('history')));
       }
-      if (url.includes('offset=25')) {
+      if (url.includes(expectedQuery)) {
         return secondPage.promise;
       }
       return Promise.resolve(
-        jsonResponse({ ...historyResponse(true), nextOffset: 25 })
+        jsonResponse({ ...historyResponse(true), ...nextPage })
       );
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -246,7 +255,7 @@ describe('dashboard startup', () => {
     firstButton.click();
     firstButton.click();
     expect(
-      fetchMock.mock.calls.filter(([url]) => String(url).includes('offset=25'))
+      fetchMock.mock.calls.filter(([url]) => String(url).includes(expectedQuery))
     ).toHaveLength(1);
     secondPage.resolve(jsonResponse({}, 503));
     await waitFor(() =>
@@ -419,6 +428,52 @@ describe('dashboard startup', () => {
       )
     );
     expect(historyRequests).toBe(2);
+  });
+
+  it.each(['available', 'history'])('keeps the %s launch token across expansion and reload', async (status) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === '/api/inline-profile-preview') {
+        return jsonResponse({
+          status,
+          contextToken: 'alice',
+          context: { authorName: 'Alice' },
+          summary: {
+            activeTotal: 1,
+            originalPoints: 1,
+            decayedPoints: 0,
+            reversedEntries: 0,
+            removalsByRule: {},
+            hasMoreEntries: false,
+          },
+        });
+      }
+      if (url.startsWith('/api/bootstrap')) {
+        return jsonResponse({ ...expandedBootstrap('history'), contextToken: 'alice' });
+      }
+      const entry = { ...historyEntry, moderatorNote: 'Exception through Friday' };
+      return jsonResponse(historyResponse(false, [entry]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await import('./dashboard');
+    const label = status === 'history' ? 'Open History' : 'Open StrikeLedger';
+    await waitFor(() => status === 'history'
+      ? buttonByText(label)
+      : expect(document.body.textContent).toContain('Alice'));
+    buttonByText(label).click();
+    devvitClient.mode = 'expanded';
+    if (status === 'available') {
+      vi.resetModules();
+      await import('./dashboard');
+    } else {
+      devvitClient.listeners[0]?.('expanded');
+    }
+    await waitFor(() => expect(document.querySelector('tbody')).not.toBeNull());
+    expect(fetchMock).toHaveBeenCalledWith('/api/bootstrap?contextToken=alice', expect.anything());
+    expect(sessionStorage.getItem('strikeledger:launchToken')).toBeNull();
+    for (const selector of ['tbody', '.compact-entry-card']) {
+      expect(document.querySelector(selector)?.textContent).toContain('Exception through Friday');
+    }
   });
 
   it('loads one preview per inline mode entry', async () => {

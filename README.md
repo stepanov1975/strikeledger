@@ -74,6 +74,8 @@ Admin includes a `Rules JSON` editor for advanced rule transfer and backup. Clic
 
 Rules JSON saves use the same revision checks, validation, and audit trail as ordinary Admin rule edits. Use this editor for rules only; stable subreddit settings such as point defaults, decay, side-effect toggles, and default templates are still controlled by the standard Devvit app settings page.
 
+Use only `warn`, `warn_remove`, and `warn_nsfw` in `pointOverrides`. Admin rejects unrecognized action names and shows which field needs correction.
+
 ## Points And Decay
 
 Default action points:
@@ -123,7 +125,7 @@ To record a warning:
 5. Add an optional public comment override if the default rule or global template is not appropriate.
 6. Submit the form.
 
-StrikeLedger checks the target before creating a ledger entry. It blocks actions when the author cannot be identified by Reddit user ID, the target is locked, the action is not valid for the target type, or the target has already reached a state that makes the selected action invalid.
+StrikeLedger checks the target before creating a ledger entry. It blocks actions when the author cannot be identified by Reddit user ID, the target is locked, the action is not valid for the target type, or the target has already reached a state that makes the selected action invalid. Comments on locked or deleted posts cannot be warned.
 
 StrikeLedger also prevents accidental duplicate warnings. A repeat submit by the same moderator for the same target, action, and rule within the retry window returns the existing ledger entry. A duplicate submit by another moderator is blocked while the existing entry is still active or partial. To record a separate issue on the same target, choose a different rule or action. To reissue the same rule and action after a mistake, reverse the existing entry first, then submit a new warning.
 
@@ -139,9 +141,11 @@ Use `StrikeLedger: History` from a post or comment to open that author's ledger 
 - Active points compared with original points.
 - Status.
 - Target link.
-- Moderator.
+- Moderator and any internal note entered with the warning.
 - Side-effect summary.
 - Reversal controls for entries that can still be reversed.
+
+When Reddit no longer provides the author's ID, History shows only entries for the selected post or comment. The author's active total appears as `Unavailable`.
 
 History is loaded from a short-lived server-issued context token. Open History from a post or comment menu item when you need a selected user's ledger, then click `Open History` on the dashboard post. On narrow/mobile screens, History shows the same entries as compact cards instead of a wide table.
 
@@ -238,8 +242,11 @@ Uninstalling or reinstalling the app may remove or orphan stored data. Treat uni
 
 ## Change History
 
-### 1.3.5 - 2026-11-21
+### 1.3.5 - 2026-12-11
 
+- Kept expanded History tied to the selected preview when opening multiple tabs.
+- Made warning notes visible to moderators and clarified when an author's total is unavailable.
+- Blocked warnings on comments under deleted posts and rejected unknown point override names.
 - Preserved rule IDs and point overrides when importing reordered Reddit rules.
 - Fixed concurrent Admin saves and preserved target History after comment deletion.
 - Added confirmation before account deletion cleanup and fixed tracking for short-lived form and view context records.

@@ -124,6 +124,10 @@ const validateTargetPreconditions = (
     return 'Comments on locked posts cannot be warned.';
   }
 
+  if (state.parentPost?.removedByCategory === 'deleted') {
+    return 'Comments on deleted posts cannot be warned.';
+  }
+
   if (nonce.action === 'warn_remove' && state.target.removed) {
     return 'Already removed content cannot be warned and removed.';
   }
@@ -295,6 +299,9 @@ export const formatCreatedToast = (
       : `Active total: ${activeTotal}.`;
   if (activeTotal === null && !wasIdempotent) {
     return `${prefix}. ${total} StrikeLedger stopped before Reddit actions.`;
+  }
+  if (entry.status === 'pending') {
+    return `${prefix}. ${total} Reddit actions are pending or unconfirmed. Check History.`;
   }
   if (entry.status === 'partial') {
     const failedLabels = failedSideEffectLabels(entry.sideEffects);
@@ -586,6 +593,10 @@ export const handleEnforcementSubmit = async (
   });
 
   switch (result.status) {
+    case 'write_unconfirmed':
+      return {
+        showToast: 'StrikeLedger could not confirm that the strike was saved. Check History before retrying.',
+      };
     case 'created': {
       if (result.activeTotal === null) {
         logInfo(

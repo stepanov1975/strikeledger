@@ -43,6 +43,8 @@ const getConfigRepository = () =>
   new ConfigRepository(new DevvitRedisStore(redis), settings);
 
 type DashboardPost = Pick<Post, 'id' | 'permalink' | 'subredditName' | 'url'>;
+const DASHBOARD_TITLE = 'StrikeLedger dashboard';
+const DASHBOARD_RECOVERY_LIMIT = 50;
 
 type DashboardPostResolution =
   | { post: DashboardPost }
@@ -99,20 +101,85 @@ const getStoredDashboardPost = async (
   }
 };
 
+const recoverDashboardPost = async (
+  subredditName: string,
+  attempt: { token: string; startedAtMs: number }
+): Promise<Post | null> => {
+  const appUser = await reddit.getAppUser();
+  if (!appUser) {
+    throw new Error('StrikeLedger app account is unavailable.');
+  }
+  const posts = await reddit
+    .getPostsByUser({
+      username: appUser.username,
+      sort: 'new',
+      limit: DASHBOARD_RECOVERY_LIMIT,
+    })
+    .all();
+  // Allow for Reddit's timestamp precision and differences between server clocks.
+  const earliestMs = attempt.startedAtMs - 60_000;
+  for (const post of posts) {
+    if (
+      post.createdAt.getTime() >= earliestMs &&
+      post.authorId === appUser.id &&
+      post.subredditName.toLowerCase() === subredditName.toLowerCase() &&
+      post.title === DASHBOARD_TITLE &&
+      (await post.getPostData())?.dashboardCreationToken === attempt.token
+    ) {
+      return post;
+    }
+  }
+  if (
+    posts.length >= DASHBOARD_RECOVERY_LIMIT &&
+    posts.every((post) => post.createdAt.getTime() >= earliestMs)
+  ) {
+    throw new Error(
+      'The Reddit post listing does not cover the dashboard creation attempt.'
+    );
+  }
+  return null;
+};
+
 const createDashboardPost = async (
   subredditName: string,
   nowMs: number
 ): Promise<DashboardPost | null> => {
   const dashboardRepository = getDashboardRepository();
-  const claim = await dashboardRepository.claimDashboardPostCreation(subredditName);
-  if (!claim) {
+  let decision = await dashboardRepository.claimDashboardPostCreation(
+    subredditName,
+    nowMs
+  );
+  if (decision.status === 'recover') {
+    const { attempt } = decision;
+    const existing = await recoverDashboardPost(subredditName, attempt);
+    if (existing) {
+      await dashboardRepository.completeDashboardPostCreation(
+        {
+          postId: existing.id,
+          subredditName,
+          createdAtMs: existing.createdAt.getTime(),
+          updatedAtMs: nowMs,
+        },
+        attempt.token
+      );
+      logInfo('dashboard.post_recovered', { subredditName, postId: existing.id });
+      return existing;
+    }
+    decision = await dashboardRepository.claimDashboardPostCreation(
+      subredditName,
+      nowMs,
+      attempt.token
+    );
+  }
+  if (decision.status !== 'claimed') {
     return null;
   }
 
   const post = await reddit.submitCustomPost({
     subredditName,
-    title: 'StrikeLedger dashboard',
+    title: DASHBOARD_TITLE,
     entry: 'dashboard',
+    postData: { dashboardCreationToken: decision.attempt.token },
     textFallback: {
       text: 'StrikeLedger moderation dashboard.',
     },
@@ -125,7 +192,7 @@ const createDashboardPost = async (
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     },
-    claim
+    decision.attempt.token
   );
   logInfo('dashboard.post_created', {
     subredditName,
@@ -173,7 +240,7 @@ const resolveDashboardPost = async (
       return {
         response: {
           showToast:
-            'StrikeLedger could not set up the dashboard. Please try again shortly.',
+            'StrikeLedger could not confirm dashboard setup. Open Admin again shortly to check.',
         },
       };
     }

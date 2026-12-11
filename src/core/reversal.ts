@@ -31,6 +31,7 @@ type ReversalResult =
   | { status: 'not_found' }
   | { status: 'missing_reason' }
   | { status: 'enforcement_in_progress' }
+  | { status: 'write_unconfirmed' }
   | {
       status: 'reversed' | 'already_reversed';
       activeTotal: number;
@@ -61,19 +62,33 @@ export const runReversal = async (
   }
 
   const config = await configRepository.getConfig();
-  const result = await ledgerRepository.reverseLedgerEntry({
-    entryId,
-    reversedAtMs: nowMs,
-    reversedBy: request.moderatorUsername,
-    reversalReason: reversalReason ?? '',
-    addNativeModNote: request.addNativeModNote,
-    ...(reversalNote ? { reversalNote } : {}),
-    config,
-    nowMs,
-  });
+  const result = await ledgerRepository
+    .reverseLedgerEntry({
+      entryId,
+      reversedAtMs: nowMs,
+      reversedBy: request.moderatorUsername,
+      reversalReason: reversalReason ?? '',
+      addNativeModNote: request.addNativeModNote,
+      ...(reversalNote ? { reversalNote } : {}),
+      config,
+      nowMs,
+    })
+    .catch((error: unknown) => {
+      logError(
+        'reversal.write_unconfirmed',
+        {
+          entryId,
+          subredditName: request.subredditName,
+          moderatorUsername: request.moderatorUsername,
+        },
+        error
+      );
+      return { status: 'write_unconfirmed' as const };
+    });
   if (
     result.status === 'not_found' ||
-    result.status === 'enforcement_in_progress'
+    result.status === 'enforcement_in_progress' ||
+    result.status === 'write_unconfirmed'
   ) {
     return result;
   }
@@ -93,7 +108,10 @@ export const runReversal = async (
   let claimed: LedgerEntry | null;
   try {
     claimed = canFinishReversalDelivery(result.entry)
-      ? await ledgerRepository.claimReversalDelivery(entryId)
+      ? await ledgerRepository.claimReversalDelivery(
+          entryId,
+          request.moderatorUsername
+        )
       : null;
     if (!claimed) {
       const current = await ledgerRepository.getLedgerEntry(entryId);

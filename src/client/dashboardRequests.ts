@@ -17,6 +17,9 @@ export const fetchJson = async <T>(url: string): Promise<T> => {
   });
 
   if (!response.ok) {
+    if (response.status === 404 && url.startsWith('/api/bootstrap?contextToken=')) {
+      throw new Error('This selection expired. Reopen History or Profile from the post or comment.');
+    }
     throw new Error(`Request failed with ${response.status}.`);
   }
 

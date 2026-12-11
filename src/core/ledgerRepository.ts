@@ -12,6 +12,11 @@ import {
   STRIKE_ACTIONS,
 } from './domain';
 import {
+  compareIndexedEntries,
+  findHistoryCursorOffset,
+  type HistoryCursor,
+} from './historyCursor';
+import {
   RETRY_WINDOW_MS,
   getDuplicateClaimKey,
   getRetryClaimKey,
@@ -21,7 +26,6 @@ import {
   isRedisTransactionConflictError,
   RedisTransactionConflictError,
   type RedisStore,
-  type ZMember,
 } from './redisStore';
 import {
   MS_PER_DAY,
@@ -86,6 +90,7 @@ export type CreateLedgerEntryResult =
       entry: LedgerEntry;
       activeTotal: number | null;
     }
+  | { status: 'write_unconfirmed' }
   | {
       status: 'duplicate';
       existingEntry: LedgerEntry;
@@ -153,7 +158,7 @@ export type ReverseLedgerEntryResult =
 
 export type CleanupLedgerRequest = {
   subredditName: string;
-  config: StrikeLedgerConfig;
+  getConfig: () => StrikeLedgerConfig | Promise<StrikeLedgerConfig>;
   nowMs: number;
   retentionDays: number;
   maxEntries: number;
@@ -250,6 +255,7 @@ type CachedActiveTotal = {
 type LedgerPage = {
   entries: LedgerEntry[];
   nextOffset: number | null;
+  incomplete?: true;
 };
 
 type LedgerPageOptions = {
@@ -265,6 +271,11 @@ type StoredLedgerEntry =
   | { status: 'unreadable' }
   | { status: 'unsupported'; version: number }
   | { status: 'valid'; entry: LedgerEntry };
+
+type LedgerEntrySlot = LedgerEntry | null | 'unreadable';
+
+const isReadableEntry = (slot: LedgerEntrySlot): slot is LedgerEntry =>
+  slot !== null && slot !== 'unreadable';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -385,7 +396,7 @@ const targetHistoryVersionKey = (targetId: string): string =>
   `target:${targetId}:history_version`;
 const LEDGER_READ_BATCH_SIZE = 100;
 const ACTIVE_TOTAL_RECALC_ATTEMPTS = 3;
-const TARGET_HISTORY_READ_ATTEMPTS = 3;
+const HISTORY_READ_ATTEMPTS = 3;
 const TARGET_HISTORY_VERSION_TTL_MS = 5 * 60 * 1000;
 const ACTIVE_TOTAL_CACHE_TTL_MS = 366 * MS_PER_DAY;
 const TARGET_DELETE_SCRUB_PAGE_SIZE = 200;
@@ -542,9 +553,6 @@ const compareEntriesNewestFirst = (
 
   return right.entryId.localeCompare(left.entryId);
 };
-
-const compareIndexedEntries = (left: ZMember, right: ZMember): number =>
-  right.score - left.score || right.member.localeCompare(left.member);
 
 const getCleanupRetentionTimestampMs = (entry: LedgerEntry): number =>
   entry.status === 'reversed' && entry.reversedAtMs !== undefined
@@ -709,23 +717,26 @@ export class LedgerRepository {
     limit: number
   ): Promise<LedgerEntry[]> {
     const page = await this.getUserLedgerPageSlots(userKey, offset, limit);
-    return page.filter((entry) => entry !== null);
+    return page.filter(isReadableEntry);
   }
 
   async getUserLedgerPreview(
     userKey: string,
     subredditName: string,
     limit: number
-  ): Promise<{ entries: LedgerEntry[]; hasMoreEntries: boolean }> {
+  ): Promise<{
+    entries: LedgerEntry[];
+    hasMoreEntries: boolean;
+    incomplete?: true;
+  }> {
     const slots = await this.getUserLedgerPageSlots(userKey, 0, limit + 1);
     return {
       entries: slots
-        .filter(
-          (entry): entry is LedgerEntry =>
-            entry !== null && isEntryForSubreddit(entry, subredditName)
-        )
+        .filter(isReadableEntry)
+        .filter((entry) => isEntryForSubreddit(entry, subredditName))
         .slice(0, limit),
       hasMoreEntries: slots.length > limit,
+      ...(slots.includes('unreadable') ? { incomplete: true } : {}),
     };
   }
 
@@ -733,7 +744,7 @@ export class LedgerRepository {
     userKey: string,
     offset: number,
     limit: number
-  ): Promise<(LedgerEntry | null)[]> {
+  ): Promise<LedgerEntrySlot[]> {
     if (limit === 0) {
       return [];
     }
@@ -771,21 +782,11 @@ export class LedgerRepository {
       offset + limit,
       { reverse: true }
     );
-    const entries = await this.getLedgerEntrySlots(
-      entryIds.slice(0, limit),
-      (raw, entryId) => {
-        try {
-          return parseLedgerEntry(raw, entryId);
-        } catch {
-          logError('ledger.account_deletion.notice_entry_unreadable', { entryId });
-          return null;
-        }
-      }
-    );
+    const entries = await this.getLedgerEntrySlots(entryIds.slice(0, limit));
     const noticeIds = new Set<string>();
     for (const entry of entries) {
       if (
-        !entry ||
+        !isReadableEntry(entry) ||
         entry.userId !== userId ||
         entry.userKey !== userKey
       ) {
@@ -848,15 +849,13 @@ export class LedgerRepository {
     entryIds: string[]
   ): Promise<LedgerEntry[]> {
     const entries = await this.getLedgerEntrySlots(entryIds);
-    return entries.filter((entry) => entry !== null);
+    return entries.filter(isReadableEntry);
   }
 
   private async getLedgerEntrySlots(
-    entryIds: string[],
-    parseEntry: (raw: string | null, entryId: string) => LedgerEntry | null =
-      parseLedgerEntry
-  ): Promise<(LedgerEntry | null)[]> {
-    const entries: (LedgerEntry | null)[] = [];
+    entryIds: string[]
+  ): Promise<LedgerEntrySlot[]> {
+    const entries: LedgerEntrySlot[] = [];
     for (
       let offset = 0;
       offset < entryIds.length;
@@ -864,39 +863,66 @@ export class LedgerRepository {
     ) {
       const batch = entryIds.slice(offset, offset + LEDGER_READ_BATCH_SIZE);
       const results = await this.store.mGet(batch.map(ledgerEntryKey));
-      entries.push(
-        ...batch.map((entryId, index) => parseEntry(results[index] ?? null, entryId))
-      );
+      for (const [index, entryId] of batch.entries()) {
+        // Devvit MGET also reports empty strings as null.
+        const raw = results[index];
+        const stored =
+          raw == null
+            ? await this.readStoredLedgerEntry(entryId)
+            : decodeLedgerEntry(raw, entryId);
+        if (stored.status === 'valid') {
+          entries.push(stored.entry);
+        } else if (stored.status === 'missing') {
+          entries.push(null);
+        } else {
+          logError('ledger.read.entry_unreadable', { entryId });
+          entries.push('unreadable');
+        }
+      }
     }
     return entries;
   }
 
   async getHistoryPage(
     scope: { userKey: string } | { targetId: string },
-    offset: number,
+    continuation: number | HistoryCursor,
     pageSize: number,
     subredditName: string
   ): Promise<LedgerPage> {
-    if ('userKey' in scope) {
-      return this.readHistoryPage(
-        offset,
-        pageSize,
-        subredditName,
-        (rank, size) => this.getUserLedgerPageSlots(scope.userKey, rank, size)
+    const readPage = (offset: number) =>
+      this.readHistoryPage(offset, pageSize, subredditName, (rank, size) =>
+        'userKey' in scope
+          ? this.getUserLedgerPageSlots(scope.userKey, rank, size)
+          : this.getTargetLedgerPageSlots(scope.targetId, rank, size)
       );
+    if ('userKey' in scope && typeof continuation === 'number') {
+      return readPage(continuation);
     }
 
-    // Both indexes contribute to the offset. Retry if their membership
-    // changes between the partition lookup and the last read.
-    const versionKey = targetHistoryVersionKey(scope.targetId);
-    for (let attempt = 0; attempt < TARGET_HISTORY_READ_ATTEMPTS; attempt += 1) {
+    const versionKey =
+      'userKey' in scope
+        ? userLedgerVersionKey(scope.userKey)
+        : targetHistoryVersionKey(scope.targetId);
+    const indexKeys =
+      'userKey' in scope
+        ? [userLedgerKey(scope.userKey)]
+        : [
+            targetEntriesKey(scope.targetId),
+            scrubbedTargetEntriesKey(scope.targetId),
+          ];
+    // Retry if writes changed the index while locating or reading the page.
+    for (let attempt = 0; attempt < HISTORY_READ_ATTEMPTS; attempt += 1) {
       const version = await this.store.get(versionKey);
-      const page = await this.readHistoryPage(
-        offset,
-        pageSize,
-        subredditName,
-        (rank, size) => this.getTargetLedgerPageSlots(scope.targetId, rank, size)
-      );
+      let offset: number;
+      if (typeof continuation === 'number') {
+        offset = continuation;
+      } else {
+        const offsets = await Promise.all(
+          indexKeys.map((key) => findHistoryCursorOffset(this.store, key, continuation))
+        );
+        offset = offsets.reduce((total, rank) => total + rank, 0);
+      }
+      const page = await readPage(offset);
       if ((await this.store.get(versionKey)) === version) {
         return page;
       }
@@ -909,22 +935,33 @@ export class LedgerRepository {
     offset: number,
     pageSize: number,
     subredditName: string,
-    getPageSlots: (rank: number, size: number) => Promise<(LedgerEntry | null)[]>
+    getPageSlots: (rank: number, size: number) => Promise<LedgerEntrySlot[]>
   ): Promise<LedgerPage> {
     const entries: LedgerEntry[] = [];
+    let incomplete = false;
     // Advance by raw index rank so filtered rows cannot end pagination early.
     for (let rank = offset; ; rank += pageSize + 1) {
       const page = await getPageSlots(rank, pageSize + 1);
       for (const [index, entry] of page.entries()) {
-        if (entry && isEntryForSubreddit(entry, subredditName)) {
+        if (entry === 'unreadable') {
+          incomplete = true;
+        } else if (entry && isEntryForSubreddit(entry, subredditName)) {
           if (entries.length === pageSize) {
-            return { entries, nextOffset: rank + index };
+            return {
+              entries,
+              nextOffset: rank + index,
+              ...(incomplete ? { incomplete: true } : {}),
+            };
           }
           entries.push(entry);
         }
       }
       if (page.length <= pageSize) {
-        return { entries, nextOffset: null };
+        return {
+          entries,
+          nextOffset: null,
+          ...(incomplete ? { incomplete: true } : {}),
+        };
       }
     }
   }
@@ -933,7 +970,7 @@ export class LedgerRepository {
     targetId: string,
     offset: number,
     limit: number
-  ): Promise<(LedgerEntry | null)[]> {
+  ): Promise<LedgerEntrySlot[]> {
     const leftKey = targetEntriesKey(targetId);
     const rightKey = scrubbedTargetEntriesKey(targetId);
     const read = (key: string, start: number, stop: number) =>
@@ -1200,7 +1237,12 @@ export class LedgerRepository {
         return { status: 'blocked', reason: 'transaction_conflict' };
       }
 
-      throw error;
+      logError(
+        'ledger.create.write_unconfirmed',
+        { entryId: entry.entryId, subredditName: entry.subredditName },
+        error
+      );
+      return { status: 'write_unconfirmed' };
     }
 
     if (result.status === 'created' || result.status === 'idempotent') {
@@ -1332,20 +1374,27 @@ export class LedgerRepository {
     }
   }
 
-  async claimReversalDelivery(entryId: string): Promise<LedgerEntry | null> {
+  async claimReversalDelivery(
+    entryId: string,
+    moderatorUsername: string
+  ): Promise<LedgerEntry | null> {
     const key = ledgerEntryKey(entryId);
     return this.store.runTransaction([key], async () => {
       const entry = await this.getLedgerEntry(entryId);
       if (!entry || !canFinishReversalDelivery(entry)) {
         return null;
       }
-      const claimed = { ...entry, reversalSideEffectsStartedAtMs: Date.now() };
+      const claimed = {
+        ...entry,
+        reversalSideEffectsStartedAtMs: Date.now(),
+        reversalSideEffectsStartedBy: moderatorUsername,
+      };
       await this.store.set(key, JSON.stringify(claimed));
       return claimed;
     });
   }
 
-  private async readLedgerEntryForCleanup(
+  private async readStoredLedgerEntry(
     entryId: string
   ): Promise<StoredLedgerEntry> {
     try {
@@ -1354,7 +1403,7 @@ export class LedgerRepository {
         entryId
       );
     } catch {
-      // A failed read cannot prove the index entry is safe to remove.
+      // A failed read cannot establish that the record is missing.
       return { status: 'unreadable' };
     }
   }
@@ -1375,10 +1424,22 @@ export class LedgerRepository {
 
     const cutoffMs =
       request.nowMs - request.retentionDays * 24 * 60 * 60 * 1000;
-    const isExpiredEntry = (entry: LedgerEntry): boolean =>
+    const configAtStart = await request.getConfig();
+    const isPastRetention = (entry: LedgerEntry): boolean =>
       isEntryForSubreddit(entry, request.subredditName) &&
-      getCleanupRetentionTimestampMs(entry) <= cutoffMs &&
-      calculateActivePoints(entry, request.config, request.nowMs) <= 0;
+      getCleanupRetentionTimestampMs(entry) <= cutoffMs;
+    const isIndependentOfDecay = (entry: LedgerEntry): boolean =>
+      entry.status === 'reversed' ||
+      entry.reversedAtMs !== undefined ||
+      entry.originalPoints === 0;
+    const canDelete = async (entry: LedgerEntry): Promise<boolean> =>
+      isPastRetention(entry) &&
+      (isIndependentOfDecay(entry) ||
+        calculateActivePoints(
+          entry,
+          await request.getConfig(),
+          request.nowMs
+        ) <= 0);
     const ledgerIndexKey = ledgerEntriesKey(request.subredditName);
     const cursorKey = cleanupCursorKey(request.subredditName);
     let cursor = parseCleanupCursor(await this.store.get(cursorKey));
@@ -1419,7 +1480,7 @@ export class LedgerRepository {
       const raw = batch[batchOffset];
       const stored =
         raw == null
-          ? await this.readLedgerEntryForCleanup(entryId)
+          ? await this.readStoredLedgerEntry(entryId)
           : decodeLedgerEntry(raw, entryId);
       if (stored.status === 'missing') {
         await this.store.zRem(ledgerIndexKey, [entryId]);
@@ -1440,12 +1501,15 @@ export class LedgerRepository {
         continue;
       }
 
-      if (!isExpiredEntry(entry)) {
+      if (
+        !isPastRetention(entry) ||
+        calculateActivePoints(entry, configAtStart, request.nowMs) > 0
+      ) {
         await this.restoreScrubbedCommentHistory(entry);
         continue;
       }
 
-      if (await this.deleteLedgerEntry(entry, isExpiredEntry)) {
+      if (await this.deleteLedgerEntry(entry, canDelete)) {
         deleted += 1;
         removedFromPage += 1;
       }
@@ -1556,7 +1620,7 @@ export class LedgerRepository {
         break;
       }
       scanned += 1;
-      const stored = await this.readLedgerEntryForCleanup(entryId);
+      const stored = await this.readStoredLedgerEntry(entryId);
       if (stored.status === 'missing') {
         await this.store.zRem(indexKey, [entryId]);
         removedFromPage += 1;
@@ -1814,7 +1878,7 @@ export class LedgerRepository {
     config: StrikeLedgerConfig,
     nowMs: number,
     subredditName?: string
-  ): Promise<number> {
+  ): Promise<number | null> {
     const { activeTotal } = await this.recalculateLedgerView(
       userKeys,
       cacheUserKey,
@@ -1831,7 +1895,7 @@ export class LedgerRepository {
     config: StrikeLedgerConfig,
     nowMs: number,
     page: LedgerPageOptions
-  ): Promise<LedgerPage & { activeTotal: number }> {
+  ): Promise<LedgerPage & { activeTotal: number | null }> {
     return this.recalculateLedgerView(
       [userKey],
       userKey,
@@ -1849,45 +1913,47 @@ export class LedgerRepository {
     nowMs: number,
     subredditName?: string,
     pageOptions?: LedgerPageOptions
-  ): Promise<LedgerPage & { activeTotal: number }> {
+  ): Promise<LedgerPage & { activeTotal: number | null }> {
     const sourceUserKeys = uniqueUserKeys([...userKeys, cacheUserKey]);
     for (let attempt = 0; attempt < ACTIVE_TOTAL_RECALC_ATTEMPTS; attempt += 1) {
       const beforeVersions = await this.getUserLedgerVersions(sourceUserKeys);
-      const { activeEntries, ...page } = await this.readLedgerView(
-        sourceUserKeys,
-        config,
-        nowMs,
-        subredditName,
-        pageOptions
-      );
+      const { activeEntries, activeTotalIncomplete, ...page } =
+        await this.readLedgerView(
+          sourceUserKeys,
+          config,
+          nowMs,
+          subredditName,
+          pageOptions
+        );
       const afterVersions = await this.getUserLedgerVersions(sourceUserKeys);
       if (!ledgerVersionsEqual(beforeVersions, afterVersions)) {
         continue;
       }
 
-      const activeTotal = calculateActiveTotalFromEntries(
-        activeEntries,
-        config,
-        nowMs
-      );
-      const intervalMs = getDecayIntervalMs(config);
-      let expiresAtMs = nowMs + ACTIVE_TOTAL_CACHE_TTL_MS;
-      for (const entry of activeEntries) {
-        if (calculateActivePoints(entry, config, nowMs) > 0) {
-          const ageMs = Math.max(0, nowMs - entry.createdAtMs);
-          const nextStep = Math.floor(ageMs / intervalMs) + 1;
-          expiresAtMs = Math.min(
-            expiresAtMs,
-            entry.createdAtMs + nextStep * intervalMs
-          );
+      const activeTotal = activeTotalIncomplete
+        ? null
+        : calculateActiveTotalFromEntries(activeEntries, config, nowMs);
+      let cache: CachedActiveTotal | null = null;
+      if (activeTotal !== null) {
+        const intervalMs = getDecayIntervalMs(config);
+        let expiresAtMs = nowMs + ACTIVE_TOTAL_CACHE_TTL_MS;
+        for (const entry of activeEntries) {
+          if (calculateActivePoints(entry, config, nowMs) > 0) {
+            const ageMs = Math.max(0, nowMs - entry.createdAtMs);
+            const nextStep = Math.floor(ageMs / intervalMs) + 1;
+            expiresAtMs = Math.min(
+              expiresAtMs,
+              entry.createdAtMs + nextStep * intervalMs
+            );
+          }
         }
+        cache = {
+          total: activeTotal,
+          decayAmount: config.decayAmount,
+          decayIntervalDays: config.decayIntervalDays,
+          expiresAtMs,
+        };
       }
-      const cache: CachedActiveTotal = {
-        total: activeTotal,
-        decayAmount: config.decayAmount,
-        decayIntervalDays: config.decayIntervalDays,
-        expiresAtMs,
-      };
       try {
         if (
           await this.cacheActiveTotalIfLedgerStable(
@@ -1911,18 +1977,17 @@ export class LedgerRepository {
       }
     }
 
-    const { activeEntries, ...page } = await this.readLedgerView(
-      sourceUserKeys,
-      config,
-      nowMs,
-      subredditName,
-      pageOptions
-    );
-    const activeTotal = calculateActiveTotalFromEntries(
-      activeEntries,
-      config,
-      nowMs
-    );
+    const { activeEntries, activeTotalIncomplete, ...page } =
+      await this.readLedgerView(
+        sourceUserKeys,
+        config,
+        nowMs,
+        subredditName,
+        pageOptions
+      );
+    const activeTotal = activeTotalIncomplete
+      ? null
+      : calculateActiveTotalFromEntries(activeEntries, config, nowMs);
     logError('ledger.active_total_cache_stale', {
       userKey: cacheUserKey,
       activeTotal,
@@ -1936,7 +2001,10 @@ export class LedgerRepository {
     nowMs: number,
     subredditName?: string,
     pageOptions?: LedgerPageOptions
-  ): Promise<LedgerPage & { activeEntries: LedgerEntry[] }> {
+  ): Promise<LedgerPage & {
+    activeEntries: LedgerEntry[];
+    activeTotalIncomplete: boolean;
+  }> {
     const cutoffMs = getActiveEntryCutoffMs(config, nowMs);
     const pageSize = pageOptions?.pageSize ?? 0;
     const requestedRows =
@@ -1945,6 +2013,8 @@ export class LedgerRepository {
     const activeEntriesById = new Map<string, LedgerEntry>();
     let remainingRows = requestedRows;
     let nextOffset: number | null = null;
+    let incomplete = false;
+    let activeTotalIncomplete = false;
     for (const userKey of userKeys) {
       let needsActiveEntries = true;
       for (let rank = 0; needsActiveEntries || remainingRows > 0; ) {
@@ -1954,6 +2024,11 @@ export class LedgerRepository {
           : Math.min(LEDGER_READ_BATCH_SIZE, requestedRows);
         const page = await this.getUserLedgerPageSlots(userKey, rank, batchSize);
         for (const [index, entry] of page.entries()) {
+          if (entry === 'unreadable') {
+            incomplete = true;
+            activeTotalIncomplete ||= needsActiveEntries;
+            continue;
+          }
           if (
             !entry ||
             (subredditName !== undefined &&
@@ -1984,7 +2059,8 @@ export class LedgerRepository {
         const oldestEntry = page.at(-1);
         if (
           cutoffMs !== null &&
-          oldestEntry &&
+          oldestEntry !== undefined &&
+          isReadableEntry(oldestEntry) &&
           oldestEntry.createdAtMs <= cutoffMs
         ) {
           needsActiveEntries = false;
@@ -1999,7 +2075,9 @@ export class LedgerRepository {
     return {
       entries,
       nextOffset,
+      ...(incomplete ? { incomplete: true } : {}),
       activeEntries: [...activeEntriesById.values()],
+      activeTotalIncomplete,
     };
   }
 
@@ -2028,7 +2106,7 @@ export class LedgerRepository {
 
   private async cacheActiveTotalIfLedgerStable(
     userKey: string,
-    cache: CachedActiveTotal,
+    cache: CachedActiveTotal | null,
     sourceUserKeys: string[],
     expectedVersions: Map<string, string | null>
   ): Promise<boolean> {
@@ -2047,7 +2125,7 @@ export class LedgerRepository {
           return false;
         }
 
-        if ((await this.store.zRange(ledgerKey, 0, 0)).length === 0) {
+        if (!cache || (await this.store.zRange(ledgerKey, 0, 0)).length === 0) {
           if ((await this.store.get(cacheKey)) !== null) {
             await this.store.del(cacheKey);
           }
@@ -2536,7 +2614,7 @@ export class LedgerRepository {
 
   private async deleteLedgerEntry(
     entry: LedgerEntry,
-    canDelete: (current: LedgerEntry) => boolean = () => true
+    canDelete: (current: LedgerEntry) => boolean | Promise<boolean>
   ): Promise<boolean> {
     const duplicateClaimKey = getDuplicateClaimKey({
       targetId: entry.targetId,
@@ -2568,7 +2646,7 @@ export class LedgerRepository {
           await this.store.get(entryKey),
           entry.entryId
         );
-        if (stored.status !== 'valid' || !canDelete(stored.entry)) {
+        if (stored.status !== 'valid') {
           return false;
         }
         const currentEntry = stored.entry;
@@ -2588,6 +2666,9 @@ export class LedgerRepository {
           (await this.store.get(
             confirmedAccountDeletionKey(currentEntry.userId)
           )) === null;
+        if (!(await canDelete(currentEntry))) {
+          return false;
+        }
         await this.store.del(entryKey, formNonceKey(currentEntry.formNonce));
         for (const userKey of currentUserKeys) {
           if (lastUserKeys.has(userKey)) {

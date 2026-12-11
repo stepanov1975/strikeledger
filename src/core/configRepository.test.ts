@@ -232,6 +232,28 @@ describe('ConfigRepository', () => {
     ).resolves.not.toBeNull();
   });
 
+  it('rejects unknown override keys on import but keeps legacy settings readable', async () => {
+    const { repo, store } = createRepo();
+    const nextConfig = {
+      ...DEFAULT_CONFIG,
+      rules: [{ ...DEFAULT_RULE, pointOverrides: { warn: 0, warnRemove: 0 } }],
+    };
+    await expect(repo.saveConfig({
+      expectedRevision: DEFAULT_CONFIG.revision,
+      nextConfig,
+      moderatorUsername: 'mod-a',
+      timestampMs: nowMs,
+    })).resolves.toMatchObject({
+      status: 'invalid',
+      issues: [{ path: 'rules.0.pointOverrides.warnRemove' }],
+    });
+    await expect(store.get('config')).resolves.toBeNull();
+    await store.set('config', JSON.stringify(nextConfig));
+    await expect(repo.getConfig()).resolves.toMatchObject({
+      rules: [{ pointOverrides: { warn: 0 } }],
+    });
+  });
+
   it('reports a null imported rule as a field validation error', async () => {
     const { repo, store } = createRepo();
     const nextConfig = JSON.parse(JSON.stringify({ ...DEFAULT_CONFIG, rules: [null] }));

@@ -52,7 +52,7 @@ export const runLedgerCleanup = async (input: {
   const options = normalizeLedgerCleanupOptions(input.payload);
   const result = await input.ledgerRepository.cleanupLedger({
     subredditName: input.subredditName,
-    config: await input.configRepository.getConfig(),
+    getConfig: () => input.configRepository.getConfig(),
     nowMs: input.nowMs,
     retentionDays: options.retentionDays,
     maxEntries: options.maxEntries,

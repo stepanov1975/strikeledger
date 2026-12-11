@@ -77,7 +77,8 @@ type SelfSummaryEntry = {
 type SelfSummaryResponse = {
   subredditName: string;
   username: string;
-  activeTotal: number;
+  activeTotal: number | null;
+  incomplete?: true;
   entries: SelfSummaryEntry[];
 };
 
@@ -190,10 +191,13 @@ const renderLimitedAccess = (summary: SelfSummaryResponse | null) => {
       username ? `u/${username}` : 'Limited access',
       `r/${summary?.subredditName ?? bootstrap.subredditName}`
     ),
-    renderMetrics([['Total points', summary?.activeTotal ?? 0]]),
+    renderMetrics([['Total points', summary?.activeTotal ?? 'Unavailable']]),
     settingsSection(
       'History',
       'Only your own compact StrikeLedger history is shown.',
+      ...(summary?.incomplete
+        ? [create('div', 'notice', 'Some ledger entries could not be read.')]
+        : []),
       renderSelfHistory(summary?.entries ?? [])
     )
   );
@@ -241,14 +245,42 @@ const loadActiveView = async (request: ExpandedViewRequest) => {
   }
 };
 
+// Expansion can reload the webview. Keep only the clicked tab's one-use hint.
+const launchTokenKey = 'strikeledger:launchToken';
+let launchToken: string | undefined;
+
+const setLaunchToken = (token?: string) => {
+  launchToken = token;
+  try {
+    if (token) {
+      sessionStorage.setItem(launchTokenKey, token);
+    } else {
+      sessionStorage.removeItem(launchTokenKey);
+    }
+  } catch {
+    // The in-memory hint still works in webviews that disable storage.
+  }
+};
+
+const getLaunchToken = () => {
+  try {
+    return launchToken ?? sessionStorage.getItem(launchTokenKey);
+  } catch {
+    return launchToken;
+  }
+};
+
 const openExpandedDashboard = async (
   event: MouseEvent,
-  status: HTMLElement
+  status: HTMLElement,
+  contextToken?: string
 ) => {
   status.textContent = '';
+  setLaunchToken(contextToken);
   try {
     await requestExpandedMode(event, DASHBOARD_ENTRYPOINT);
   } catch (error) {
+    setLaunchToken();
     status.textContent =
       error instanceof Error
         ? error.message
@@ -258,7 +290,8 @@ const openExpandedDashboard = async (
 
 const renderInlineLauncher = (
   buttonLabel = 'Open StrikeLedger',
-  description = 'Open the moderation dashboard in expanded mode.'
+  description = 'Open the moderation dashboard in expanded mode.',
+  contextToken?: string
 ) => {
   const shell = create('div', 'launcher-shell');
   const copy = create('div', 'launcher-copy');
@@ -272,7 +305,7 @@ const renderInlineLauncher = (
   button.type = 'button';
   const status = create('p', 'launcher-status');
   button.addEventListener('click', (event) => {
-    void openExpandedDashboard(event, status);
+    void openExpandedDashboard(event, status, contextToken);
   });
   actions.append(button, status);
 
@@ -308,7 +341,7 @@ const renderInlineProfilePreview = (preview: Extract<
   button.type = 'button';
   const status = create('p', 'launcher-status');
   button.addEventListener('click', (event) => {
-    void openExpandedDashboard(event, status);
+    void openExpandedDashboard(event, status, preview.contextToken);
   });
   actions.append(button, status);
 
@@ -369,7 +402,8 @@ const renderInlineContent = async (generation: number) => {
     if (preview.status === 'history') {
       renderInlineLauncher(
         'Open History',
-        'Open the selected user history in expanded mode.'
+        'Open the selected user history in expanded mode.',
+        preview.contextToken
       );
       return;
     }
@@ -390,11 +424,15 @@ const renderStartupError = (error: unknown) => {
 
 const startDashboard = async (generation: number) => {
   if (!bootstrap) {
-    const response = await fetchJson<BootstrapResponse>('/api/bootstrap');
+    const token = getLaunchToken();
+    const response = await fetchJson<BootstrapResponse>(
+      token ? `/api/bootstrap?contextToken=${encodeURIComponent(token)}` : '/api/bootstrap'
+    );
     if (!isCurrentModeRender(generation, 'expanded')) {
       return;
     }
 
+    setLaunchToken();
     bootstrap = response;
     const launch = resolveDashboardLaunch(
       response,

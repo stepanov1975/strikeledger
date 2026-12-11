@@ -33,7 +33,12 @@ describe('DashboardRepository', () => {
 
   it('preserves a competing claim and post when dashboard finalization loses ownership', async () => {
     const { repo, store } = createRepo();
-    const claim = await repo.claimDashboardPostCreation('testsub');
+    const decision = await repo.claimDashboardPostCreation('testsub', nowMs);
+    expect(decision.status).toBe('claimed');
+    if (decision.status !== 'claimed') {
+      throw new Error('Expected new dashboard creation.');
+    }
+    const { token } = decision.attempt;
     const dashboard = {
       postId: 't3_dashboard',
       subredditName: 'testsub',
@@ -44,17 +49,18 @@ describe('DashboardRepository', () => {
 
     await expect(
       repo.completeDashboardPostCreation(earlierDashboard, 'earlier-claim')
-    ).rejects.toThrow('claim expired');
-    await expect(store.get('dashboard_post_creation')).resolves.toBe(claim);
+    ).rejects.toThrow('claim is unavailable');
+    await expect(repo.claimDashboardPostCreation('testsub', nowMs + 61_000))
+      .resolves.toEqual({ status: 'recover', attempt: decision.attempt });
     await expect(repo.getDashboardPost('testsub')).resolves.toBeNull();
 
     const read = vi.spyOn(store, 'get');
-    await repo.completeDashboardPostCreation(dashboard, claim ?? '');
+    await repo.completeDashboardPostCreation(dashboard, token);
     expect(read).toHaveBeenCalledExactlyOnceWith('dashboard_post_creation');
 
     await expect(
       repo.completeDashboardPostCreation(earlierDashboard, 'earlier-claim')
-    ).rejects.toThrow('claim expired');
+    ).rejects.toThrow('claim is unavailable');
     await expect(repo.getDashboardPost('testsub')).resolves.toEqual(dashboard);
   });
 

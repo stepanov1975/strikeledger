@@ -40,7 +40,13 @@ export type DashboardBootstrapRecord = {
 
 const dashboardPostKey = 'dashboard_post_id';
 const dashboardPostCreationKey = 'dashboard_post_creation';
-const DASHBOARD_POST_CREATION_TTL_MS = 60_000;
+const DASHBOARD_POST_CREATION_WAIT_MS = 60_000;
+
+type DashboardPostCreation = { token: string; startedAtMs: number };
+
+type DashboardPostCreationDecision =
+  | { status: 'busy' }
+  | { status: 'claimed' | 'recover'; attempt: DashboardPostCreation };
 const dashboardBootstrapKey = (
   subredditName: string,
   moderatorUsername: string
@@ -49,6 +55,20 @@ const dashboardBootstrapKey = (
 
 const parseJson = <T>(raw: string | null): T | null =>
   raw === null ? null : (JSON.parse(raw) as T);
+
+const readDashboardPostCreation = (
+  raw: string | null
+): DashboardPostCreation | null => {
+  const attempt = raw?.startsWith('{')
+    ? parseJson<DashboardPostCreation>(raw)
+    : null;
+  return attempt &&
+    typeof attempt.token === 'string' &&
+    attempt.token &&
+    Number.isSafeInteger(attempt.startedAtMs)
+    ? attempt
+    : null;
+};
 
 const isExpired = (record: { expiresAtMs?: number }): boolean =>
   record.expiresAtMs !== undefined && record.expiresAtMs <= Date.now();
@@ -106,22 +126,31 @@ export class DashboardRepository {
   }
 
   async claimDashboardPostCreation(
-    subredditName: string
-  ): Promise<string | null> {
-    const claim = crypto.randomUUID();
+    subredditName: string,
+    nowMs = Date.now(),
+    checkedAttempt?: string
+  ): Promise<DashboardPostCreationDecision> {
     return this.store.runTransaction(
       [dashboardPostKey, dashboardPostCreationKey],
       async () => {
-        if (
-          (await this.getDashboardPost(subredditName)) ||
-          (await this.store.get(dashboardPostCreationKey))
-        ) {
-          return null;
+        if (await this.getDashboardPost(subredditName)) {
+          return { status: 'busy' };
         }
-        await this.store.set(dashboardPostCreationKey, claim, {
-          expiresAtMs: Date.now() + DASHBOARD_POST_CREATION_TTL_MS,
-        });
-        return claim;
+        const raw = await this.store.get(dashboardPostCreationKey);
+        const previous = readDashboardPostCreation(raw);
+        // Older versions stored a short-lived string claim.
+        if (
+          raw &&
+          (!previous || nowMs < previous.startedAtMs + DASHBOARD_POST_CREATION_WAIT_MS)
+        ) {
+          return { status: 'busy' };
+        }
+        if (previous && previous.token !== checkedAttempt) {
+          return { status: 'recover', attempt: previous };
+        }
+        const attempt = { token: crypto.randomUUID(), startedAtMs: nowMs };
+        await this.store.set(dashboardPostCreationKey, JSON.stringify(attempt));
+        return { status: 'claimed', attempt };
       }
     );
   }
@@ -134,7 +163,10 @@ export class DashboardRepository {
       this.store.runTransaction(
         [dashboardPostKey, dashboardPostCreationKey],
         async () => {
-          if ((await this.store.get(dashboardPostCreationKey)) !== claim) {
+          const attempt = readDashboardPostCreation(
+            await this.store.get(dashboardPostCreationKey)
+          );
+          if (attempt?.token !== claim) {
             const existing = await this.getDashboardPost(record.subredditName);
             return existing?.postId === record.postId;
           }
@@ -145,7 +177,7 @@ export class DashboardRepository {
       );
     const saved = await finalize().catch(() => finalize());
     if (!saved) {
-      throw new Error('StrikeLedger dashboard creation claim expired.');
+      throw new Error('StrikeLedger dashboard creation claim is unavailable.');
     }
   }
 
@@ -218,13 +250,17 @@ export class DashboardRepository {
 
   async consumeDashboardBootstrap(
     subredditName: string,
-    moderatorUsername: string
+    moderatorUsername: string,
+    expectedToken?: string
   ): Promise<DashboardBootstrapRecord | null> {
     const key = dashboardBootstrapKey(subredditName, moderatorUsername);
     return this.store.runTransaction([key], async () => {
       const record = parseJson<DashboardBootstrapRecord>(
         await this.store.get(key)
       );
+      if (expectedToken && record?.contextToken !== expectedToken) {
+        return null;
+      }
       if (record) {
         await this.store.del(key);
       }

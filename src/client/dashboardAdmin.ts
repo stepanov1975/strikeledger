@@ -42,7 +42,7 @@ type SettingsSaveResponse =
 
 type RecalculateResponse = {
   userKey: string;
-  activeTotal: number;
+  activeTotal: number | null;
 };
 
 type SettingsAuditResponse = {
@@ -861,7 +861,9 @@ const recalculateUserTotal = async (
     showSettingsStatus(
       status,
       'notice',
-      `${result.userKey}: active total ${result.activeTotal}.`
+      result.activeTotal === null
+        ? `Active total for ${result.userKey} is unavailable. Some ledger entries could not be read.`
+        : `${result.userKey}: active total ${result.activeTotal}.`
     );
   } catch (error) {
     if (isCurrent()) {

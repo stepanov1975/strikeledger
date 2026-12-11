@@ -159,7 +159,8 @@ const validateActionPoints = (
 const validateRule = (
   issues: ConfigValidationIssue[],
   rule: unknown,
-  index: number
+  index: number,
+  source: 'stored' | 'submitted'
 ) => {
   const path = `rules.${index}`;
 
@@ -233,6 +234,17 @@ const validateRule = (
       message: 'Point overrides must be an object.',
     });
   } else if (rule.pointOverrides) {
+    // Older releases saved unknown keys. Keep those installs readable for repair.
+    if (source === 'submitted') {
+      for (const key of Object.keys(rule.pointOverrides)) {
+        if (!STRIKE_ACTIONS.some((action) => action === key)) {
+          issues.push({
+            path: `${path}.pointOverrides.${key}`,
+            message: `Unknown action. Use ${STRIKE_ACTIONS.join(', ')}.`,
+          });
+        }
+      }
+    }
     for (const action of STRIKE_ACTIONS) {
       const value = rule.pointOverrides[action];
       if (
@@ -250,7 +262,8 @@ const validateRule = (
 };
 
 export const validateConfig = (
-  config: unknown
+  config: unknown,
+  source: 'stored' | 'submitted' = 'submitted'
 ): ConfigValidationIssue[] => {
   const issues: ConfigValidationIssue[] = [];
 
@@ -296,7 +309,7 @@ export const validateConfig = (
     }
 
     const ruleIds = new Set<string>();
-    config.rules.forEach((rule, index) => validateRule(issues, rule, index));
+    config.rules.forEach((rule, index) => validateRule(issues, rule, index, source));
     config.rules.forEach((rule, index) => {
       if (!isRecord(rule) || typeof rule.id !== 'string') {
         return;

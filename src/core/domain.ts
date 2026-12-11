@@ -106,6 +106,7 @@ export type LedgerEntry = {
   reversalReason?: string;
   reversalNote?: string;
   reversalSideEffectsStartedAtMs?: number | null;
+  reversalSideEffectsStartedBy?: string;
 };
 
 export const ACTION_LABELS: Record<StrikeAction, string> = {

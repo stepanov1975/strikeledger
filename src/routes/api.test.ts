@@ -512,6 +512,31 @@ describe('api routes', () => {
     expect(redis.values.has('dashboard_bootstrap:testsub:mod-a')).toBe(false);
   });
 
+  it('opens the previewed author without consuming a newer launch in another tab', async () => {
+    const { api, redis } = await loadApi(['posts']);
+    await seedViewContext(redis, { token: 'alice' });
+    await seedViewContext(redis, { token: 'bob', userKey: 'id:t2_bob' });
+    await seedViewContext(redis, { token: 'foreign', subredditName: 'elsewhere' });
+    const key = 'dashboard_bootstrap:testsub:mod-a';
+    await redis.set(key, JSON.stringify({
+      view: 'profile',
+      contextToken: 'bob',
+      subredditName: 'testsub',
+      moderatorUsername: 'mod-a',
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 900_000,
+    }));
+
+    expect((await api.request('/bootstrap?contextToken=expired')).status).toBe(404);
+    expect((await api.request('/bootstrap?contextToken=foreign')).status).toBe(404);
+    const first = await api.request('/bootstrap?contextToken=alice');
+    expect(await first.json()).toMatchObject({ view: 'history', contextToken: 'alice' });
+    expect(redis.values.has(key)).toBe(true);
+    const second = await api.request('/bootstrap?contextToken=bob');
+    expect(await second.json()).toMatchObject({ contextToken: 'bob' });
+    expect(redis.values.has(key)).toBe(false);
+  });
+
   it('ignores expired pending dashboard bootstrap records', async () => {
     const { api, redis } = await loadApi(['posts']);
     await redis.set(
@@ -1076,6 +1101,7 @@ describe('api routes', () => {
       redis,
       buildEntry({
         entryId: 'self-entry',
+        moderatorNote: 'Moderator eyes only',
         userKey: 'id:t2_mod_a',
         username: 'mod-a',
         ruleLabel: 'Rule 1 - Spam',
@@ -1192,7 +1218,7 @@ describe('api routes', () => {
   it('reads history from a server-side view context token', async () => {
     const { api, redis } = await loadApi(['posts']);
     await seedViewContext(redis);
-    await seedLedger(redis);
+    await seedLedger(redis, buildEntry({ moderatorNote: 'Exception through Friday' }));
 
     const response = await api.request('/history?contextToken=token-1');
     const body = await response.json();
@@ -1204,6 +1230,7 @@ describe('api routes', () => {
       entries: [
         {
           entryId: 'entry-1',
+          moderatorNote: 'Exception through Friday',
           activePoints: 3,
         },
       ],
@@ -1342,6 +1369,54 @@ describe('api routes', () => {
     ]);
   });
 
+  it('shows readable History entries and marks the total unavailable when an entry cannot be read', async () => {
+    const { api, redis } = await loadApi(['posts']);
+    await seedViewContext(redis);
+    const createdAtMs = Date.now();
+    await seedLedger(redis, buildEntry({ entryId: 'readable', createdAtMs }));
+    await seedLedger(redis, buildEntry({ entryId: 'unreadable', createdAtMs: createdAtMs + 1 }));
+    await redis.set('ledger_entry:unreadable', '{invalid');
+    await seedActiveTotal(redis, 9);
+
+    const response = await api.request('/history?contextToken=token-1');
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      incomplete: true,
+      activeTotal: null,
+      entries: [{ entryId: 'readable' }],
+    });
+    expect(redis.values.get('user:id:t2_user:active_total')).toBeUndefined();
+  });
+
+  it.each(['author', 'target'])('continues %s History after the anchor is removed and a new strike arrives', async (scope) => {
+    const { api, redis } = await loadApi(['posts']);
+    await seedViewContext(redis, scope === 'target' ? { userKey: undefined } : {});
+    const createdAtMs = Date.now();
+    for (let index = 1; index <= 27; index += 1) {
+      await seedLedger(redis, buildEntry({
+        entryId: `entry-${String(index).padStart(2, '0')}`,
+        createdAtMs,
+      }));
+    }
+    const first = await api.request('/history?contextToken=token-1');
+    const firstPage = await first.json() as { nextCursor?: string };
+    expect(firstPage.nextCursor).toBeTypeOf('string');
+
+    await redis.del('ledger_entry:entry-03');
+    await redis.zRem('user:id:t2_user:ledger', ['entry-03']);
+    await redis.zRem('target:t3_target:entries', ['entry-03']);
+    await seedLedger(redis, buildEntry({ entryId: 'entry-new', createdAtMs: createdAtMs + 1 }));
+
+    const params = new URLSearchParams({ contextToken: 'token-1', cursor: firstPage.nextCursor! });
+    const second = await api.request(`/history?${params}`);
+    expect(second.status).toBe(200);
+    await expect(second.json()).resolves.toMatchObject({
+      entries: [{ entryId: 'entry-02' }, { entryId: 'entry-01' }],
+      nextOffset: null,
+    });
+  });
+
   it('reads history by username for moderator dashboard lookup', async () => {
     const { api, reddit, redis } = await loadApi(['all']);
     const entry = buildEntry({
@@ -1384,8 +1459,8 @@ describe('api routes', () => {
         targetId: 't3_target',
         targetKind: 'post',
       },
-      activeTotal: 0,
-      entries: [{ entryId: 'entry-1' }],
+      activeTotal: null,
+      entries: [{ entryId: 'entry-1', activePoints: 3 }],
     });
   });
 
@@ -1433,7 +1508,7 @@ describe('api routes', () => {
       );
       expect(lastPage.status).toBe(200);
       await expect(lastPage.json()).resolves.toMatchObject({
-        activeTotal: scope === 'author' ? 1 : 0,
+        activeTotal: scope === 'author' ? 1 : null,
         entries: [{ entryId: 'entry-0', activePoints: 1 }],
         nextOffset: null,
       });
@@ -2076,6 +2151,7 @@ describe('api routes', () => {
       buildEntry({
         status: 'reversed',
         reversedAtMs: Date.now() - 120_000,
+        reversedBy: 'original-mod',
         reversalReason: 'original reason',
         reversalSideEffectsStartedAtMs: null,
         sideEffects: { ...EMPTY_SIDE_EFFECTS, reversalUserNotice: 'pending' },
@@ -2095,6 +2171,8 @@ describe('api routes', () => {
     await expect((await finish()).json()).resolves.toMatchObject({
       entry: {
         reversalReason: 'original reason',
+        reversedBy: 'original-mod',
+        reversalSideEffectsStartedBy: 'mod-a',
         canFinishReversalDelivery: false,
         sideEffects: {
           reversalModNote: 'skipped',
@@ -2108,6 +2186,20 @@ describe('api routes', () => {
     });
     expect(reddit.addModNote).not.toHaveBeenCalled();
     expect(reddit.modMail.createConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an uncertain reversal save without attempting Reddit delivery', async () => {
+    const { api, redis, reddit } = await loadApi(['posts']);
+    await seedLedger(redis);
+    vi.spyOn(redis, 'watch').mockRejectedValueOnce(new Error('Redis unavailable.'));
+    const response = await api.request('/reverse', {
+      method: 'POST',
+      body: JSON.stringify({ entryId: 'entry-1', reversalReason: 'Issued in error' }),
+    });
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: 'reversal_write_unconfirmed' });
+    expect(reddit.modMail.createConversation).not.toHaveBeenCalled();
   });
 
   it.each([undefined, Date.now() - 120_000])(
